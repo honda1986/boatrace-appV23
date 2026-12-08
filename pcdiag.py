@@ -32,6 +32,8 @@ PATTERNS = {
     "lock": "まだ動いています",
     "fail": "★失敗",
     "v23_push": "v23 を push しました",
+    "no_change": "変更なし",
+    "pushed": "push しました",
 }
 
 
@@ -66,6 +68,29 @@ def collect():
     d["ahead"], d["behind"] = (int(ab[0]), int(ab[1])) if len(ab) == 2 and all(x.isdigit() for x in ab) else (None, None)
     d["head_date"] = _git("log", "-1", "--format=%cd", "--date=iso").strip()[:25]
     d["origin_date"] = _git("log", "-1", "--format=%cd", "--date=iso", "origin/main").strip()[:25]
+    # git の「作業中」の印が残っていないか（強制終了で残ると、取り込みも commit も黙って失敗する）
+    import time
+    locks = {}
+    for f in ("index.lock", "HEAD.lock", "ORIG_HEAD.lock", "shallow.lock", "config.lock",
+              os.path.join("refs", "heads", "main.lock"), os.path.join("refs", "remotes", "origin", "main.lock")):
+        p = os.path.join(g, f)
+        if os.path.exists(p):
+            locks[f.replace(os.sep, "/")] = round((time.time() - os.path.getmtime(p)) / 60)
+    d["locks"] = locks                                  # {名前: 何分前からあるか}
+    d["branch"] = _git("rev-parse", "--abbrev-ref", "HEAD").strip()[:30]
+    # 害の無い書き込みを1回ためして、失敗の種類だけ見る（メッセージの本文は載せない）
+    try:
+        p = subprocess.run(["git", "-C", V24, "update-index", "-q", "--refresh"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=60)
+        err = (p.stderr or "").lower()
+        kinds = [k for k, w in (("index.lock", "index.lock"), ("permission", "permission denied"),
+                                ("unlink", "unable to unlink"), ("invalid_path", "invalid path"),
+                                ("too_long", "too long"), ("corrupt", "corrupt"), ("bad_object", "bad object"),
+                                ("needs_merge", "needs merge"), ("needs_update", "needs update"))
+                 if w in err]
+        d["write_test"] = {"code": p.returncode, "kinds": kinds}
+    except Exception as e:
+        d["write_test"] = {"err": type(e).__name__}
     logs = sorted(glob.glob(os.path.join(LOGS, "yosou_*.log")))
     if logs:
         name = os.path.basename(logs[-1])
