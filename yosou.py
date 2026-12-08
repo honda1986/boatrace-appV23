@@ -570,6 +570,14 @@ def keep_last_day(args, date):
 
 def save(args, data):
     """data.json と days/ の両方に同じ中身を書き、集計を更新する"""
+    # ★一時的（2026-12-09）。PC で回るときだけ、PC の v24 の状態を入れる（pcdiag.py）
+    try:
+        import pcdiag
+        dg = pcdiag.collect()
+        if dg:
+            data["pc_diag"] = dg
+    except Exception as e:
+        data["pc_diag"] = {"err": type(e).__name__}
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     for p in (args.out, day_path(args, data["date"])):
         os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
