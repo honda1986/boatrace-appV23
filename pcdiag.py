@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 """pcdiag.py -- ★一時的なもの（2026-12-09）。PC の v24 が GitHub に書き込めていない原因を、v23 経由で見る
 
+★原因は v24 の .git/index.lock の残り（11/29 01:23 から）。60分より古ければここで消す。
+
 v24 の PC の心拍は 2026-11-23 07:04 で止まっているのに、同じ PC から v23 には15分ごとに push できている。
 PC のログは GitHub に上がらないので、v23 が PC で回るときに、隣の v24 のフォルダ（..\\v24）の状態を
 data.json の "pc_diag" に入れる（v23 は PC から push できているので届く）。
@@ -77,6 +79,16 @@ def collect():
         if os.path.exists(p):
             locks[f.replace(os.sep, "/")] = round((time.time() - os.path.getmtime(p)) / 60)
     d["locks"] = locks                                  # {名前: 何分前からあるか}
+    # ★index.lock が60分より古ければ消す（2026-12-09）。PC のタスクは10分で切られるので、
+    #   それより古い印は強制終了の残りで、git が使っているものではない。
+    #   11/29 01:23 から残っていて、v24 の取り込み・commit がずっと黙って失敗していた
+    lk = os.path.join(g, "index.lock")
+    if os.path.exists(lk) and time.time() - os.path.getmtime(lk) > 60 * 60:
+        try:
+            os.remove(lk)
+            d["removed_lock"] = True
+        except OSError as e:
+            d["removed_lock"] = type(e).__name__
     d["branch"] = _git("rev-parse", "--abbrev-ref", "HEAD").strip()[:30]
     # 害の無い書き込みを1回ためして、失敗の種類だけ見る（メッセージの本文は載せない）
     try:
