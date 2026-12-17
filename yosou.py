@@ -311,6 +311,59 @@ def net_time(hhmm):
 
 
 # ---------------------------------------------------------------- 特徴量
+# ★今節F・今節ST の補正（v24 の band_howto.md §40、2026-12-18）。
+#   v23 は今節フライングのある選手を高く見すぎていた。今節Fがあると今節得点率が空になり（uchisankaku も公式も。
+#   学習データも同じ）初日の選手と同じに見えるうえ、F数はプラスに効いていた。今節ST も使っていなかった（効き 0%）。
+#   過去レース（2025/06〜2026/11）の3着内 実際 / v23: 今節F・F2以上 19.6% / 30.5%、今節ST 0.22以上 約37% / 約39.5%。
+#   3連単120組に選手の区分ごとの係数（1着・2着・3着）を掛けて合計1に戻す。係数は前半で決めて後半で確かめ
+#   （区分の選手がいるレースの3連単の対数損失 −0.0016 [−0.0027, −0.0004]）、いまの値は全期間で決め直したもの。
+#   区分は上から順（重ならない）。勝負の回収率は変わらない（前半 86.0→85.7%、後半 80.8→80.8%）
+ADJ = {"F2": (0.350, 0.421, 0.733),    # 今節Fあり かつ F数 ≥ 2
+       "F1": (0.658, 0.942, 0.870),    # 今節Fあり かつ F数 < 2
+       "ST遅": (0.846, 0.882, 0.887),   # 今節2走以上で 今節ST ≥ 0.22
+       "ST速": (1.132, 1.051, 1.029)}   # 今節2走以上で 今節ST ≤ 0.13
+ADJ_ST_SLOW, ADJ_ST_FAST, ADJ_MIN_RUNS = 0.22, 0.13, 2
+
+
+def adj_group(x):
+    """選手の補正の区分（ADJ のキー）。当てはまらなければ None"""
+    if x.get("f_now"):
+        return "F2" if (x.get("f_count") or 0) >= 2 else "F1"
+    st, nr = x.get("st_setsu"), x.get("nruns") or 0
+    if st is not None and nr >= ADJ_MIN_RUNS:
+        if st >= ADJ_ST_SLOW:
+            return "ST遅"
+        if st <= ADJ_ST_FAST:
+            return "ST速"
+    return None
+
+
+def adjust(combos, lanes):
+    """cascade の [(組, 確率)] に今節F・今節ST の補正を掛ける → (1着, 2着, 3着の確率, 組, 区分)。
+    区分の選手がいなければ確率はそのまま（1着の確率は cascade に渡した p と同じ）"""
+    g = [None] * 6
+    for x in lanes:
+        g[int(x["lane"]) - 1] = adj_group(x)
+    out = []
+    for c, v in combos:
+        k = 1.0
+        for pos, t in enumerate(c.split("-")):
+            grp = g[int(t) - 1]
+            if grp:
+                k *= ADJ[grp][pos]
+        out.append((c, v * k))
+    s = sum(v for _, v in out)
+    out = [(c, v / s) for c, v in out]
+    out.sort(key=lambda z: -z[1])
+    p1, p2m, p3m = np.zeros(6), np.zeros(6), np.zeros(6)
+    for c, v in out:
+        a, b, d = (int(t) - 1 for t in c.split("-"))
+        p1[a] += v
+        p2m[b] += v
+        p3m[d] += v
+    return p1, p2m, p3m, out, g
+
+
 def build_rows(page, jcd, raw_entries):
     """1場ぶんの (レース, 艇) 行を作る。raw_entries は公式出走表からの補完用"""
     out = []
@@ -333,6 +386,8 @@ def build_rows(page, jcd, raw_entries):
                 "c_ren3": x.get("c_ren3"), "c_st": x.get("c_st"),
                 "name": x.get("name"), "cls": x.get("cls"),
                 "toban": x.get("toban"),
+                # ★今節の走にフライングがあるか（補正 ADJ の区分。runs は uchisankaku も公式も同じ形）
+                "f_now": any(str(z.get("fin")) == "F" for z in (x.get("runs") or [])),
             })
         out.append({"rno": r["rno"], "name": r.get("name", ""),
                     "day_no": page.get("day_no"), "n_days": page.get("n_days"),
@@ -698,6 +753,7 @@ def main():
             why = explain(race, contrib, fi)
             base = {c: X[:, fi[c]] for c in feats}
             p2m, p3m, combos = cascade(base, p, m2, m3, n2, n3)
+            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"])   # ★今節F・今節ST の補正
             keep = prev.get((jcd, race["rno"]))
             # 深夜など、コース別がまだ公開されていない時間に取った記録は
             # 全艇 cwin=0 になる。これを引き継ぐと一日中0のままになるので捨てる。
@@ -729,7 +785,8 @@ def main():
                               "tok": x.get("tok"), "srank": x.get("srank"),
                               "st": x.get("st_setsu"), "cwin": x.get("c_win"),
                               "nwin": x.get("n_win"), "lwin": x.get("l_win"),
-                              "m2": x.get("m_2ren"), "why": why[i]})
+                              "m2": x.get("m_2ren"), "why": why[i],
+                              "adj": grp[int(x["lane"]) - 1]})
             top = int(np.argmax(p))
             races.append({
                 "rno": race["rno"], "name": race["name"],
