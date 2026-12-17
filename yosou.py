@@ -92,7 +92,15 @@ def fetch_motor(path="motor/latest.json"):
     try:
         j = json.load(open(path, encoding="utf-8"))
         v = {str(k): float(x) for k, x in (j.get("values") or {}).items()}
-        print("モーター純度 {} {}人".format(j.get("date"), len(v)))
+        # ★古い純度は「欠測」ではなく「別のモーターの数字」になる（節が変わると選手は別のモーターに乗る）。
+        #   3日より古ければ空欄にする（v24 と同じ。2026-12-17）。PC では v24 が公式から作り直した
+        #   新しい純度を写してくる（v24 の v23pc.py）ので、ふだんはここに当たらない
+        d = str(j.get("date") or "")
+        age = (datetime.now(JST).date() - datetime.strptime(d, "%Y%m%d").date()).days
+        if age > 3:
+            print("★モーター純度が古い（{}、{}日前）ので空欄で予想します".format(d, age))
+            return {}
+        print("モーター純度 {} {}人".format(d, len(v)))
         return v
     except Exception as e:
         print("モーター純度が取れません {}".format(type(e).__name__))
