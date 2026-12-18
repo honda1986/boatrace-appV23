@@ -6,6 +6,7 @@ import itertools
 import os
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -52,7 +53,15 @@ class TestGroup(unittest.TestCase):
         self.assertIsNone(g({}))                                     # 初日
 
 
-class TestAdjust(unittest.TestCase):
+class NoCalib(unittest.TestCase):
+    """1着確率の当て直し（§43b、いつも掛かる）を外して、ほかの補正だけを見る"""
+    def setUp(self):
+        p = mock.patch.object(Y, "CALIB_K", (1.0,) * 7)
+        p.start()
+        self.addCleanup(p.stop)
+
+
+class TestAdjust(NoCalib):
     def test_no_group_unchanged(self):
         cb = combos_from(P1)
         p1, p2m, p3m, out, g = Y.adjust(cb, lanes())
@@ -173,7 +182,7 @@ class TestWhy(unittest.TestCase):
             self.assertEqual(any(z["k"] == "フライング" for z in out[1]), want)
 
 
-class TestForm(unittest.TestCase):
+class TestForm(NoCalib):
     """中日の調子の補正（form_group / adjust の FORM / form_reason）"""
     def test_group(self):
         g = Y.form_group
@@ -228,7 +237,7 @@ class TestForm(unittest.TestCase):
         self.assertIsNone(Y.build_rows(page, 14, {})[0]["lanes"][0]["form"])
 
 
-class TestShonichi(unittest.TestCase):
+class TestShonichi(NoCalib):
     """初日の1号艇の補正"""
     def page(self, day_no, n_days):
         L = [{"lane": i, "tokuten": None, "n_win": 5.0} for i in range(1, 7)]
@@ -249,6 +258,61 @@ class TestShonichi(unittest.TestCase):
         r = Y.shonichi_reason({"shonichi": True})
         self.assertEqual((r["k"], r["d"]), ("初日の1号艇", -1))
         self.assertIsNone(Y.shonichi_reason({"shonichi": False}))
+
+
+class TestSec43(NoCalib):
+    """§43: 展示タイム・1着確率の当て直し・江戸川の1号艇"""
+    def test_tenji_rank(self):
+        self.assertEqual(Y.tenji_rank({1: 6.70, 2: 6.75, 3: 6.70, 4: 6.80, 5: 6.90, 6: 6.85}),
+                         {1: 1, 3: 1, 2: 3, 4: 4, 6: 5, 5: 6})
+
+    def test_parse_tenji(self):
+        for name in ("beforeinfo_20261110_22_12.html", "beforeinfo_20261110_4_1.html"):
+            with open(os.path.join(HERE, "fixtures", name), encoding="utf-8") as f:
+                tj = Y.parse_tenji(f.read())
+            self.assertEqual(sorted(tj), [1, 2, 3, 4, 5, 6])
+            self.assertTrue(all(6.0 <= v <= 7.5 for v in tj.values()), tj)
+        self.assertIsNone(Y.parse_tenji("<html></html>"))
+
+    def test_tenji_adjust(self):
+        cb = combos_from(P1)
+        L = lanes(**{f"l{i}": {"trank": i, "tenji": 6.6 + i / 100} for i in range(1, 7)})
+        p1, p2m, p3m, out, g = Y.adjust(cb, L)
+        self.assertGreater(p1[0], P1[0])            # 展示1位は上げる
+        self.assertLess(p1[5], P1[5])               # 展示6位は下げる
+        self.assertAlmostEqual(sum(v for _, v in out), 1.0)
+        self.assertEqual(Y.tenji_reason(L[0])["d"], 1)
+        self.assertIsNone(Y.tenji_reason(L[2]))     # 3位は出さない
+        self.assertEqual(Y.tenji_reason(L[5])["d"], -1)
+        self.assertIsNone(Y.tenji_reason({"trank": None}))
+
+    def test_edogawa(self):
+        cb = combos_from(P1)
+        a = Y.adjust(cb, lanes(), jcd=3)[0]
+        b = Y.adjust(cb, lanes(), jcd=4)[0]
+        self.assertLess(a[0], P1[0])
+        np.testing.assert_allclose(b, P1, rtol=1e-9)
+
+    def test_merge_dup(self):
+        W = [{"k": "今節ST", "v": "0.15", "note": "", "d": 1}, {"k": "全国勝率", "v": "6.0", "note": "", "d": 1}]
+        r = Y.tenji_reason({"trank": 1, "tenji": 6.70})
+        self.assertEqual([z["k"] for z in Y.merge_why(W, [r])], ["展示タイム", "今節ST", "全国勝率"])
+
+
+class TestCalib(unittest.TestCase):
+    """§43b 1着確率の当て直し（本番の係数のまま）"""
+    def test_calib(self):
+        cb = combos_from(P1)                         # 1号艇 45%（35〜50%）、2号艇 18%（10〜20%）など
+        p1, p2m, p3m, out, g = Y.adjust(cb, lanes())
+        self.assertLess(p1[0], P1[0])               # 35〜50% は下げる（係数 0.865）
+        self.assertGreater(p1[4], P1[4])            # 8%（5〜10%）は上げる（1.116）
+        self.assertAlmostEqual(sum(v for _, v in out), 1.0)
+        np.testing.assert_allclose([p1.sum(), p2m.sum(), p3m.sum()], [1, 1, 1])
+
+    def test_strong(self):
+        q = np.array([0.72, 0.10, 0.08, 0.05, 0.03, 0.02])
+        p1 = Y.adjust(combos_from(q), lanes())[0]
+        self.assertGreater(p1[0], q[0])             # 65%〜 は上げる（1.131）
 
 
 class TestFNow(unittest.TestCase):
