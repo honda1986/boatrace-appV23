@@ -228,6 +228,29 @@ class TestForm(unittest.TestCase):
         self.assertIsNone(Y.build_rows(page, 14, {})[0]["lanes"][0]["form"])
 
 
+class TestShonichi(unittest.TestCase):
+    """初日の1号艇の補正"""
+    def page(self, day_no, n_days):
+        L = [{"lane": i, "tokuten": None, "n_win": 5.0} for i in range(1, 7)]
+        return {"races": [{"rno": 1, "lanes": L}], "day_no": day_no, "n_days": n_days}
+
+    def test_flag(self):
+        L = Y.build_rows(self.page(1, 6), 14, {})[0]["lanes"]
+        self.assertEqual([x["shonichi"] for x in L], [True] + [False] * 5)
+        for dn, nd in ((2, 6), (1, 3), (None, None)):
+            L = Y.build_rows(self.page(dn, nd), 14, {})[0]["lanes"]
+            self.assertFalse(any(x["shonichi"] for x in L))
+
+    def test_adjust(self):
+        cb = combos_from(P1)
+        p1, p2m, p3m, out, g = Y.adjust(cb, lanes(l1={"shonichi": True}))
+        self.assertLess(p1[0], P1[0])
+        self.assertAlmostEqual(sum(v for _, v in out), 1.0)
+        r = Y.shonichi_reason({"shonichi": True})
+        self.assertEqual((r["k"], r["d"]), ("初日の1号艇", -1))
+        self.assertIsNone(Y.shonichi_reason({"shonichi": False}))
+
+
 class TestFNow(unittest.TestCase):
     def page(self, runs):
         x = {"lane": 1, "cls": "A1", "f_count": 2, "n_runs": len(runs), "st_setsu": 0.38,
