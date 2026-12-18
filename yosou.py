@@ -364,6 +364,21 @@ def adjust(combos, lanes):
     return p1, p2m, p3m, out, g
 
 
+def redo_for_adj(keep, date, now):
+    """補正（ADJ）を入れる前に作った当日の予想を、作り直してよいか。
+    作り直すのは まだ締切前・結果なし・勝負でない・通知していない レースだけ。
+    勝負や通知の記録が食い違わないように、手を付けたレースはそのまま残す（2026-12-18 に入れた日の分のため）"""
+    boats = keep.get("boats") or []
+    if not boats or any("adj" in b for b in boats):
+        return False                      # 補正の後に作った予想
+    if date != now.strftime("%Y%m%d"):
+        return False
+    if keep.get("result") or keep.get("shobu") or keep.get("notified") or keep.get("notified_final"):
+        return False
+    left = mins_left(keep.get("net") or keep.get("close"), now)
+    return left is not None and left >= 1
+
+
 def build_rows(page, jcd, raw_entries):
     """1場ぶんの (レース, 艇) 行を作る。raw_entries は公式出走表からの補完用"""
     out = []
@@ -770,6 +785,8 @@ def main():
                         keep.setdefault("notified", False)
                     else:
                         keep = None          # combos が無い版は作り直す
+                if keep and redo_for_adj(keep, date, now):
+                    keep = None              # ★補正（ADJ）の前に作った予想は、まだ手を付けていなければ作り直す
                 if keep:
                     races.append(keep)
                     continue
