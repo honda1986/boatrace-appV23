@@ -323,6 +323,13 @@ ADJ = {"F2": (0.350, 0.421, 0.733),    # 今節Fあり かつ F数 ≥ 2
        "ST遅": (0.846, 0.882, 0.887),   # 今節2走以上で 今節ST ≥ 0.22
        "ST速": (1.132, 1.051, 1.029)}   # 今節2走以上で 今節ST ≤ 0.13
 ADJ_ST_SLOW, ADJ_ST_FAST, ADJ_MIN_RUNS = 0.22, 0.13, 2
+# ★中日の調子の補正（v24 の band_howto.md §42b、2026-12-18）。v23 は中日（3日目〜最終日の2日前、4日以上の節）に
+#   今節の調子を軽く見ていた。今節得点率 − 全国勝率 が −1.5 以下（不調）の選手を高く、+1.5 以上（好調）の選手を低く見る。
+#   §40 の補正の後に掛け算で重ねる（今節Fの選手には掛けない）。前半で決めて後半で確かめ（掛かるレースの3連単の
+#   対数損失 −0.0032 [−0.0052, −0.0013]）、いまの値は全期間で決め直したもの。勝負の回収率は変わらない
+FORM = {"不調": (0.829, 0.905, 0.867),   # 今節得点率 − 全国勝率 ≤ −1.5
+        "好調": (1.101, 1.103, 1.038)}   # 今節得点率 − 全国勝率 ≥ +1.5
+FORM_LO, FORM_HI = -1.5, 1.5
 
 
 def adj_group(x):
@@ -338,19 +345,37 @@ def adj_group(x):
     return None
 
 
+def form_group(x, day_no, n_days):
+    """中日の調子の区分（FORM のキー）。中日でない・今節Fあり・数字が無ければ None"""
+    if not n_days or n_days < 4 or not day_no or not (3 <= day_no <= n_days - 2):
+        return None
+    if x.get("f_now") or x.get("tok") is None or x.get("n_win") is None:
+        return None
+    dif = x["tok"] - x["n_win"]
+    if dif <= FORM_LO:
+        return "不調"
+    if dif >= FORM_HI:
+        return "好調"
+    return None
+
+
 def adjust(combos, lanes):
     """cascade の [(組, 確率)] に今節F・今節ST の補正を掛ける → (1着, 2着, 3着の確率, 組, 区分)。
     区分の選手がいなければ確率はそのまま（1着の確率は cascade に渡した p と同じ）"""
     g = [None] * 6
+    fm = [None] * 6
     for x in lanes:
         g[int(x["lane"]) - 1] = adj_group(x)
+        fm[int(x["lane"]) - 1] = x.get("form")      # 中日の調子（build_rows で決める）
     out = []
     for c, v in combos:
         k = 1.0
         for pos, t in enumerate(c.split("-")):
-            grp = g[int(t) - 1]
+            grp, f = g[int(t) - 1], fm[int(t) - 1]
             if grp:
                 k *= ADJ[grp][pos]
+            if f:
+                k *= FORM[f][pos]
         out.append((c, v * k))
     s = sum(v for _, v in out)
     out = [(c, v / s) for c, v in out]
@@ -392,12 +417,29 @@ def adj_reason(x, grp):
     return None
 
 
-def merge_why(why, reason):
-    """補正の理由を先頭に入れて3行にする。同じ話のモデルの行（今節ST・フライング）は重ねない"""
-    if not reason:
+def form_reason(x):
+    """中日の調子の補正を掛けた選手の理由の1行。掛けていなければ None"""
+    f = x.get("form")
+    if f not in FORM:
+        return None
+    dif = x["tok"] - x["n_win"]
+    return {"k": "今節得点率", "v": f"{x['tok']:.2f}",
+            "note": f"全国勝率より{dif:+.1f}({f})・補正で{'下げた' if f == '不調' else '上げた'}",
+            "d": -1 if f == "不調" else 1}
+
+
+def merge_why(why, reasons):
+    """補正の理由（1つか、いくつかのリスト）を先頭に入れて3行にする。同じ話のモデルの行は重ねない"""
+    if isinstance(reasons, dict):
+        reasons = [reasons]
+    reasons = [r for r in (reasons or []) if r]
+    if not reasons:
         return why
-    dup = {"今節ST"} if reason["k"] == "今節ST" else {"フライング", "今節ST"}
-    return [reason] + [z for z in (why or []) if z["k"] not in dup][:2]
+    dup = set()
+    for r in reasons:
+        dup |= {"今節ST"} if r["k"] == "今節ST" else {"今節得点率"} if r["k"] == "今節得点率" else {"フライング", "今節ST"}
+    rest = [z for z in (why or []) if z["k"] not in dup]
+    return (reasons + rest)[:3]
 
 
 def build_rows(page, jcd, raw_entries):
@@ -425,6 +467,8 @@ def build_rows(page, jcd, raw_entries):
                 # ★今節の走にフライングがあるか（補正 ADJ の区分。runs は uchisankaku も公式も同じ形）
                 "f_now": any(str(z.get("fin")) == "F" for z in (x.get("runs") or [])),
             })
+        for x in lanes:              # ★中日の調子（補正 FORM の区分）
+            x["form"] = form_group(x, page.get("day_no"), page.get("n_days"))
         out.append({"rno": r["rno"], "name": r.get("name", ""),
                     "day_no": page.get("day_no"), "n_days": page.get("n_days"),
                     "jcd": jcd, "lanes": lanes})
@@ -826,8 +870,9 @@ def main():
                               "st": x.get("st_setsu"), "cwin": x.get("c_win"),
                               "nwin": x.get("n_win"), "lwin": x.get("l_win"),
                               "m2": x.get("m_2ren"),
-                              "why": merge_why(why[i], adj_reason(x, grp[int(x["lane"]) - 1])),
-                              "adj": grp[int(x["lane"]) - 1]})
+                              "why": merge_why(why[i], [adj_reason(x, grp[int(x["lane"]) - 1]),
+                                                        form_reason(x)]),
+                              "adj": grp[int(x["lane"]) - 1], "form": x.get("form")})
             top = int(np.argmax(p))
             races.append({
                 "rno": race["rno"], "name": race["name"],
