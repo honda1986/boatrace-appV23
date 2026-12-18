@@ -379,6 +379,27 @@ def redo_for_adj(keep, date, now):
     return left is not None and left >= 1
 
 
+def adj_reason(x, grp):
+    """補正（ADJ）を掛けた選手の理由の1行（画面の why と同じ形）。区分が無ければ None"""
+    if grp in ("F2", "F1"):
+        return {"k": "今節フライング", "v": "あり",
+                "note": f"F{(x.get('f_count') or 0):.0f}・補正で下げた", "d": -1}
+    st = x.get("st_setsu")
+    if grp == "ST遅" and st is not None:
+        return {"k": "今節ST", "v": f"{st:.2f}", "note": f"遅い({ADJ_ST_SLOW:.2f}以上)・補正で下げた", "d": -1}
+    if grp == "ST速" and st is not None:
+        return {"k": "今節ST", "v": f"{st:.2f}", "note": f"速い({ADJ_ST_FAST:.2f}以下)・補正で上げた", "d": 1}
+    return None
+
+
+def merge_why(why, reason):
+    """補正の理由を先頭に入れて3行にする。同じ話のモデルの行（今節ST・フライング）は重ねない"""
+    if not reason:
+        return why
+    dup = {"今節ST"} if reason["k"] == "今節ST" else {"フライング", "今節ST"}
+    return [reason] + [z for z in (why or []) if z["k"] not in dup][:2]
+
+
 def build_rows(page, jcd, raw_entries):
     """1場ぶんの (レース, 艇) 行を作る。raw_entries は公式出走表からの補完用"""
     out = []
@@ -468,6 +489,8 @@ def explain(race, contrib, fi):
             c = sum(contrib[i][fi[f]] for f in cols if f in fi)
             if abs(c) < 1e-9:
                 continue
+            if name == "フライング" and c > 0:
+                continue                      # ★F数はプラスに出さない（モデルの癖。v24 band_howto §41）
             note, shown = "", None
             if fmt == "cls":
                 shown = L[i].get("cls")
@@ -802,7 +825,8 @@ def main():
                               "tok": x.get("tok"), "srank": x.get("srank"),
                               "st": x.get("st_setsu"), "cwin": x.get("c_win"),
                               "nwin": x.get("n_win"), "lwin": x.get("l_win"),
-                              "m2": x.get("m_2ren"), "why": why[i],
+                              "m2": x.get("m_2ren"),
+                              "why": merge_why(why[i], adj_reason(x, grp[int(x["lane"]) - 1])),
                               "adj": grp[int(x["lane"]) - 1]})
             top = int(np.argmax(p))
             races.append({

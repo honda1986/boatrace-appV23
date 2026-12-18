@@ -137,6 +137,42 @@ class TestRedo(unittest.TestCase):
         self.assertFalse(f(self.race(boats=[]), "20261218", self.NOW))
 
 
+class TestWhy(unittest.TestCase):
+    """画面の理由: 補正の行を先頭に入れる・F数はプラスに出さない"""
+    W = [{"k": "全国勝率", "v": "6.07", "note": "", "d": 1},
+         {"k": "フライング", "v": "F2", "note": "", "d": 1},
+         {"k": "今節ST", "v": "0.24", "note": "", "d": -1},
+         {"k": "級別", "v": "A2", "note": "", "d": 1}]
+
+    def test_none(self):
+        self.assertIs(Y.merge_why(self.W, Y.adj_reason({}, None)), self.W)
+
+    def test_st(self):
+        r = Y.adj_reason({"st_setsu": 0.24}, "ST遅")
+        self.assertEqual((r["k"], r["v"], r["d"]), ("今節ST", "0.24", -1))
+        w = Y.merge_why(self.W, r)
+        self.assertEqual([z["k"] for z in w], ["今節ST", "全国勝率", "フライング"])
+        r = Y.adj_reason({"st_setsu": 0.1}, "ST速")
+        self.assertEqual((r["v"], r["d"]), ("0.10", 1))
+
+    def test_f(self):
+        r = Y.adj_reason({"f_count": 2.0}, "F2")
+        self.assertEqual((r["k"], r["d"]), ("今節フライング", -1))
+        self.assertIn("F2", r["note"])
+        w = Y.merge_why(self.W, r)
+        self.assertEqual([z["k"] for z in w], ["今節フライング", "全国勝率", "級別"])
+
+    def test_explain_no_plus_f(self):
+        """モデルが F数をプラスに見ても理由には出さない。マイナスなら出す"""
+        L = [{"lane": i, "f_count": float(i % 3), "cls": "A1" if i == 1 else "B1"} for i in range(1, 7)]
+        fi = {f: k for k, f in enumerate(["f_count", "is_f2", "has_f", "cls_val"])}
+        for sign, want in ((1, False), (-1, True)):
+            contrib = np.zeros((6, len(fi) + 1))
+            contrib[:, fi["f_count"]] = 0.5 * sign
+            out = Y.explain({"lanes": L}, contrib, fi)
+            self.assertEqual(any(z["k"] == "フライング" for z in out[1]), want)
+
+
 class TestFNow(unittest.TestCase):
     def page(self, runs):
         x = {"lane": 1, "cls": "A1", "f_count": 2, "n_runs": len(runs), "st_setsu": 0.38,
