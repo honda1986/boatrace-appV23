@@ -334,6 +334,19 @@ FORM_LO, FORM_HI = -1.5, 1.5
 #   （1着率 実際 52% / v23 56%）。事前登録の検証では1着は良くなったが3連単では良くなったと言えず不合格。
 #   ユーザーの判断で入れた。係数は全期間で決めたもの（1着・2着・3着）
 SHONICHI = (0.815, 0.961, 0.935)
+# ★残っていたずれの補正（v24 の band_howto.md §43、2026-12-18）。3つとも前半で決めて後半で確かめて合格、値は全期間で決め直したもの。
+#   43a 展示タイム: v23 は朝に予想するので展示を見ていなかった（3着内 展示1位 −3〜4ポイント、展示6位 +4ポイント）。
+#       締切 TENJI_WIN 分前から直前情報を取り、展示タイムの順位（同じタイムは良い方の順位）で係数を掛けて作り直す
+#       （後半の3連単の対数損失 −0.0133 [−0.0154, −0.0113]。これまでの補正でいちばん大きい）
+#   43b 1着確率の当て直し: v23 の1着確率は 35〜65% で高すぎ、65%〜 で低すぎた（S字）。
+#       §40・§42 の補正の後の1着確率で7つに分け、その艇が1着になる組に係数を掛ける（後半 −0.0012 [−0.0021, −0.0003]）
+#   43c 江戸川の1号艇: 1着率 実際 46〜48% / v23 51%（江戸川のレースで後半 −0.0069 [−0.0109, −0.0026]）
+TENJI = {1: (1.257, 1.156, 1.074), 2: (1.061, 1.095, 1.069), 3: (0.925, 0.987, 1.026),
+         4: (0.877, 0.944, 0.982), 5: (0.804, 0.916, 0.951), 6: (0.703, 0.810, 0.878)}
+TENJI_WIN = 40           # 締切（ネット）までこの分数以内なら直前情報を取る（展示は締切30〜40分前に出る）
+CALIB_EDGES = (0.05, 0.10, 0.20, 0.35, 0.50, 0.65)
+CALIB_K = (1.054, 1.116, 0.977, 0.908, 0.865, 0.932, 1.131)   # 〜5%・5〜10・10〜20・20〜35・35〜50・50〜65・65%〜
+EDO_JCD, EDO1 = 3, (0.796, 0.939, 1.029)                       # 江戸川の1号艇（1着・2着・3着）
 
 
 def adj_group(x):
@@ -363,16 +376,58 @@ def form_group(x, day_no, n_days):
     return None
 
 
-def adjust(combos, lanes):
-    """cascade の [(組, 確率)] に今節F・今節ST の補正を掛ける → (1着, 2着, 3着の確率, 組, 区分)。
-    区分の選手がいなければ確率はそのまま（1着の確率は cascade に渡した p と同じ）"""
+def tenji_rank(tj):
+    """{艇番: 展示タイム} → {艇番: 順位}。速い順に1位。同じタイムは良い方の順位をそろって取る"""
+    return {b: 1 + sum(1 for v in tj.values() if v < t) for b, t in tj.items()}
+
+
+def fetch_tenji(sess, jcd, rno, date):
+    """公式の直前情報から展示タイム {艇番: 秒}。6艇そろわなければ None"""
+    try:
+        r = sess.get(f"{BASE}/beforeinfo", params={"rno": rno, "jcd": f"{jcd:02d}", "hd": date}, timeout=25)
+        r.raise_for_status()
+        r.encoding = "utf-8"
+    except requests.RequestException:
+        return None
+    return parse_tenji(r.text)
+
+
+def parse_tenji(html):
+    soup = BeautifulSoup(html, "html.parser")
+    card = soup.find("table", class_=lambda c: c and "is-w748" in c)
+    out = {}
+    for tb in (card.find_all("tbody") if card else []):
+        tr = tb.find("tr")
+        tds = tr.find_all("td", recursive=False) if tr else []
+        if not tds:
+            continue
+        lane = next((int(m.group(1)) for c in tds[0].get("class", [])
+                     for m in [re.match(r"is-boatColor(\d)", c)] if m), None)
+        if lane is None:
+            t0 = tds[0].get_text(strip=True)
+            lane = int(t0) if t0.isdigit() else None
+        if lane is None or not (1 <= lane <= 6):
+            continue
+        for td in tds:
+            t = TK.norm(td.get_text())
+            if re.fullmatch(r"[4-9]\.\d{2}", t):
+                out.setdefault(lane, float(t))
+                break
+    return out if len(out) == 6 else None
+
+
+def adjust(combos, lanes, jcd=None):
+    """cascade の [(組, 確率)] に補正を掛ける → (1着, 2着, 3着の確率, 組, 区分)。
+    §40 今節F・今節ST、§42 中日の調子・初日の1号艇、§43 1着確率の当て直し・江戸川の1号艇・展示タイム（trank があれば）"""
     g = [None] * 6
     fm = [None] * 6
     sh = [False] * 6
+    tr = [None] * 6
     for x in lanes:
         g[int(x["lane"]) - 1] = adj_group(x)
         fm[int(x["lane"]) - 1] = x.get("form")      # 中日の調子（build_rows で決める）
         sh[int(x["lane"]) - 1] = bool(x.get("shonichi"))   # 初日の1号艇（build_rows で決める）
+        tr[int(x["lane"]) - 1] = x.get("trank")     # 展示タイムの順位（直前情報が取れたときだけ）
     out = []
     for c, v in combos:
         k = 1.0
@@ -387,6 +442,23 @@ def adjust(combos, lanes):
         out.append((c, v * k))
     s = sum(v for _, v in out)
     out = [(c, v / s) for c, v in out]
+    # §43b の区分は ここまでの1着確率で決める（検証と同じ）
+    q1 = np.zeros(6)
+    for c, v in out:
+        q1[int(c[0]) - 1] += v
+    cal = [CALIB_K[int(np.digitize(q1[b], CALIB_EDGES))] for b in range(6)]
+    out2 = []
+    for c, v in out:
+        lane3 = [int(t) - 1 for t in c.split("-")]
+        k = cal[lane3[0]]
+        for pos, b in enumerate(lane3):
+            if jcd == EDO_JCD and b == 0:
+                k *= EDO1[pos]
+            if tr[b] in TENJI:
+                k *= TENJI[tr[b]][pos]
+        out2.append((c, v * k))
+    s = sum(v for _, v in out2)
+    out = [(c, v / s) for c, v in out2]
     out.sort(key=lambda z: -z[1])
     p1, p2m, p3m = np.zeros(6), np.zeros(6), np.zeros(6)
     for c, v in out:
@@ -443,6 +515,19 @@ def shonichi_reason(x):
     return {"k": "初日の1号艇", "v": None, "note": "v23は初日に1号艇を高く見やすい・補正で下げた", "d": -1}
 
 
+def tenji_reason(x):
+    """展示タイムの補正の理由の1行。3位と取れていないときは None"""
+    rk, t = x.get("trank"), x.get("tenji")
+    if rk not in TENJI or rk == 3 or t is None:
+        return None
+    up = rk <= 2
+    return {"k": "展示タイム", "v": f"{t:.2f}", "note": f"{rk}位・補正で{'上げた' if up else '下げた'}",
+            "d": 1 if up else -1}
+
+
+WHY_DUP = {"今節ST": {"今節ST"}, "今節得点率": {"今節得点率"}, "今節フライング": {"フライング", "今節ST"}}
+
+
 def merge_why(why, reasons):
     """補正の理由（1つか、いくつかのリスト）を先頭に入れて3行にする。同じ話のモデルの行は重ねない"""
     if isinstance(reasons, dict):
@@ -452,7 +537,7 @@ def merge_why(why, reasons):
         return why
     dup = set()
     for r in reasons:
-        dup |= {"今節ST"} if r["k"] == "今節ST" else {"今節得点率"} if r["k"] == "今節得点率" else {"フライング", "今節ST"}
+        dup |= WHY_DUP.get(r["k"], set())
     rest = [z for z in (why or []) if z["k"] not in dup]
     return (reasons + rest)[:3]
 
@@ -836,6 +921,28 @@ def main():
     if prev:
         print(f"前回の予想を引き継ぎます {len(prev)}レース")
 
+    # 2.5) ★直前情報（展示タイム、§43a）。締切 TENJI_WIN 分前から、まだ展示を入れていないレースだけ取る。
+    #      取れたレースは展示の補正を入れて作り直す（本命の通知を出したレースと結果の出たレースはそのまま）
+    tenji = {}
+    want = []
+    if date == now.strftime("%Y%m%d"):
+        for jcd, page in open_v:
+            sc = scheds.get(jcd) or []
+            for r in page.get("races", []):
+                close = sc[r["rno"] - 1] if len(sc) >= r["rno"] else None
+                left = mins_left(net_time(close) if close else None, now)
+                k = prev.get((jcd, r["rno"])) or {}
+                if left is None or not (1 <= left <= TENJI_WIN):
+                    continue
+                if k.get("tenji") or k.get("result") or k.get("notified_final"):
+                    continue
+                want.append((jcd, r["rno"]))
+    if want:
+        with ThreadPoolExecutor(max_workers=args.workers) as ex:
+            got = list(ex.map(lambda jr: fetch_tenji(sess, jr[0], jr[1], date), want))
+        tenji = {jr: tj for jr, tj in zip(want, got) if tj}
+        print(f"展示タイム {len(tenji)}/{len(want)}レース（締切{TENJI_WIN}分前から）")
+
     # 3) 予想
     venues = []
     for jcd, page in open_v:
@@ -852,8 +959,14 @@ def main():
             why = explain(race, contrib, fi)
             base = {c: X[:, fi[c]] for c in feats}
             p2m, p3m, combos = cascade(base, p, m2, m3, n2, n3)
-            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"])   # ★今節F・今節ST の補正
+            tj = tenji.get((jcd, race["rno"]))
+            if tj:                              # ★展示タイム（§43a）
+                rk = tenji_rank(tj)
+                for x in race["lanes"]:
+                    x["tenji"], x["trank"] = tj.get(int(x["lane"])), rk.get(int(x["lane"]))
+            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"], jcd)   # ★補正（§40・§42・§43）
             keep = prev.get((jcd, race["rno"]))
+            carry = None
             # 深夜など、コース別がまだ公開されていない時間に取った記録は
             # 全艇 cwin=0 になる。これを引き継ぐと一日中0のままになるので捨てる。
             if (keep and keep.get("boats") and not keep.get("result")
@@ -871,6 +984,8 @@ def main():
                         keep = None          # combos が無い版は作り直す
                 if keep and redo_for_adj(keep, date, now):
                     keep = None              # ★補正（ADJ）の前に作った予想は、まだ手を付けていなければ作り直す
+                if keep and tj:
+                    carry, keep = keep, None   # ★展示を入れて作り直す。通知の記録だけ引き継ぐ
                 if keep:
                     races.append(keep)
                     continue
@@ -888,8 +1003,10 @@ def main():
                               "nwin": x.get("n_win"), "lwin": x.get("l_win"),
                               "m2": x.get("m_2ren"),
                               "why": merge_why(why[i], [adj_reason(x, grp[int(x["lane"]) - 1]),
-                                                        form_reason(x), shonichi_reason(x)]),
-                              "adj": grp[int(x["lane"]) - 1], "form": x.get("form")})
+                                                        form_reason(x), shonichi_reason(x),
+                                                        tenji_reason(x)]),
+                              "adj": grp[int(x["lane"]) - 1], "form": x.get("form"),
+                              "tenji": x.get("tenji"), "trank": x.get("trank")})
             top = int(np.argmax(p))
             races.append({
                 "rno": race["rno"], "name": race["name"],
@@ -907,6 +1024,12 @@ def main():
                 "shobu": False,          # オッズを見てから確定する
                 "notified": False,
             })
+            if tj:
+                races[-1]["tenji"] = True     # 展示を入れた（次の回からはそのまま引き継ぐ）
+            if carry:                         # 展示で作り直したレースは、通知の記録を引き継ぐ（勝負はオッズを取り直して決め直す）
+                for k in ("notified", "tansui"):
+                    if k in carry:
+                        races[-1][k] = carry[k]
         races.sort(key=lambda r: r["rno"])
         venues.append({"jcd": jcd, "venue": VENUE[jcd],
                        "day_no": page.get("day_no"), "n_days": page.get("n_days"),
