@@ -109,6 +109,34 @@ class TestAdjust(unittest.TestCase):
         np.testing.assert_allclose(a[0], b[0])
 
 
+class TestRedo(unittest.TestCase):
+    """補正の前に作った当日の予想を作り直すか（redo_for_adj）"""
+    NOW = Y.datetime(2026, 12, 18, 16, 30, tzinfo=Y.JST)
+
+    def race(self, **kw):
+        r = {"net": "17:00", "close": "17:01", "boats": [{"lane": i, "p": 0.1} for i in range(1, 7)],
+             "shobu": False, "notified": False}
+        r.update(kw)
+        return r
+
+    def test_redo(self):
+        self.assertTrue(Y.redo_for_adj(self.race(), "20261218", self.NOW))
+        # 勝負から外れて buy だけ残っているレースも作り直す（オッズは取り直す）
+        self.assertTrue(Y.redo_for_adj(self.race(buy=[{"c": "1-2-3", "y": 100}], X=12000), "20261218", self.NOW))
+
+    def test_keep(self):
+        f = Y.redo_for_adj
+        self.assertFalse(f(self.race(boats=[{"lane": 1, "adj": None}]), "20261218", self.NOW))  # 補正の後
+        self.assertFalse(f(self.race(shobu=True), "20261218", self.NOW))
+        self.assertFalse(f(self.race(notified=True), "20261218", self.NOW))
+        self.assertFalse(f(self.race(notified_final=True), "20261218", self.NOW))
+        self.assertFalse(f(self.race(result={"hit": "1-2-3"}), "20261218", self.NOW))
+        self.assertFalse(f(self.race(net="16:30"), "20261218", self.NOW))       # 締切が過ぎた
+        self.assertFalse(f(self.race(net=None, close=None), "20261218", self.NOW))
+        self.assertFalse(f(self.race(), "20261217", self.NOW))                  # 別の日
+        self.assertFalse(f(self.race(boats=[]), "20261218", self.NOW))
+
+
 class TestFNow(unittest.TestCase):
     def page(self, runs):
         x = {"lane": 1, "cls": "A1", "f_count": 2, "n_runs": len(runs), "st_setsu": 0.38,
