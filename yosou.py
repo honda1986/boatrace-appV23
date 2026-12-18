@@ -330,6 +330,10 @@ ADJ_ST_SLOW, ADJ_ST_FAST, ADJ_MIN_RUNS = 0.22, 0.13, 2
 FORM = {"不調": (0.829, 0.905, 0.867),   # 今節得点率 − 全国勝率 ≤ −1.5
         "好調": (1.101, 1.103, 1.038)}   # 今節得点率 − 全国勝率 ≥ +1.5
 FORM_LO, FORM_HI = -1.5, 1.5
+# ★初日の1号艇の補正（v24 の band_howto.md §42a、2026-12-18）。v23 は初日（4日以上の節）に1号艇を高く見る
+#   （1着率 実際 52% / v23 56%）。事前登録の検証では1着は良くなったが3連単では良くなったと言えず不合格。
+#   ユーザーの判断で入れた。係数は全期間で決めたもの（1着・2着・3着）
+SHONICHI = (0.815, 0.961, 0.935)
 
 
 def adj_group(x):
@@ -364,9 +368,11 @@ def adjust(combos, lanes):
     区分の選手がいなければ確率はそのまま（1着の確率は cascade に渡した p と同じ）"""
     g = [None] * 6
     fm = [None] * 6
+    sh = [False] * 6
     for x in lanes:
         g[int(x["lane"]) - 1] = adj_group(x)
         fm[int(x["lane"]) - 1] = x.get("form")      # 中日の調子（build_rows で決める）
+        sh[int(x["lane"]) - 1] = bool(x.get("shonichi"))   # 初日の1号艇（build_rows で決める）
     out = []
     for c, v in combos:
         k = 1.0
@@ -376,6 +382,8 @@ def adjust(combos, lanes):
                 k *= ADJ[grp][pos]
             if f:
                 k *= FORM[f][pos]
+            if sh[int(t) - 1]:
+                k *= SHONICHI[pos]
         out.append((c, v * k))
     s = sum(v for _, v in out)
     out = [(c, v / s) for c, v in out]
@@ -428,6 +436,13 @@ def form_reason(x):
             "d": -1 if f == "不調" else 1}
 
 
+def shonichi_reason(x):
+    """初日の1号艇の補正を掛けた選手の理由の1行。掛けていなければ None"""
+    if not x.get("shonichi"):
+        return None
+    return {"k": "初日の1号艇", "v": None, "note": "v23は初日に1号艇を高く見やすい・補正で下げた", "d": -1}
+
+
 def merge_why(why, reasons):
     """補正の理由（1つか、いくつかのリスト）を先頭に入れて3行にする。同じ話のモデルの行は重ねない"""
     if isinstance(reasons, dict):
@@ -467,8 +482,10 @@ def build_rows(page, jcd, raw_entries):
                 # ★今節の走にフライングがあるか（補正 ADJ の区分。runs は uchisankaku も公式も同じ形）
                 "f_now": any(str(z.get("fin")) == "F" for z in (x.get("runs") or [])),
             })
-        for x in lanes:              # ★中日の調子（補正 FORM の区分）
-            x["form"] = form_group(x, page.get("day_no"), page.get("n_days"))
+        dn, nd = page.get("day_no"), page.get("n_days")
+        for x in lanes:              # ★中日の調子（補正 FORM の区分）・初日の1号艇（補正 SHONICHI）
+            x["form"] = form_group(x, dn, nd)
+            x["shonichi"] = bool(dn == 1 and nd and nd >= 4 and int(x["lane"]) == 1)
         out.append({"rno": r["rno"], "name": r.get("name", ""),
                     "day_no": page.get("day_no"), "n_days": page.get("n_days"),
                     "jcd": jcd, "lanes": lanes})
@@ -871,7 +888,7 @@ def main():
                               "nwin": x.get("n_win"), "lwin": x.get("l_win"),
                               "m2": x.get("m_2ren"),
                               "why": merge_why(why[i], [adj_reason(x, grp[int(x["lane"]) - 1]),
-                                                        form_reason(x)]),
+                                                        form_reason(x), shonichi_reason(x)]),
                               "adj": grp[int(x["lane"]) - 1], "form": x.get("form")})
             top = int(np.argmax(p))
             races.append({
