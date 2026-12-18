@@ -1,0 +1,138 @@
+"""今節F・今節ST の補正（yosou.adjust / adj_group / build_rows の f_now）。外には触らない
+
+  python -m unittest discover -s tests
+"""
+import itertools
+import os
+import sys
+import unittest
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import yosou as Y   # noqa: E402
+
+
+def combos_from(p1):
+    """1着 p1、2着・3着は残りの艇から p1 に比例して選ぶ 120組（cascade と同じ形、確率の大きい順）"""
+    out = []
+    for a, b, c in itertools.permutations(range(6), 3):
+        r2 = 1.0 - p1[a]
+        r3 = r2 - p1[b]
+        out.append((f"{a+1}-{b+1}-{c+1}", p1[a] * p1[b] / r2 * p1[c] / r3))
+    out.sort(key=lambda z: -z[1])
+    return out
+
+
+def lanes(**kw):
+    """6艇ぶんの行。kw は {艇番: {項目: 値}}"""
+    out = []
+    for i in range(1, 7):
+        x = {"lane": i, "f_count": 0, "st_setsu": 0.16, "nruns": 3, "f_now": False}
+        x.update(kw.get(f"l{i}", {}))
+        out.append(x)
+    return out
+
+
+P1 = np.array([0.45, 0.18, 0.13, 0.11, 0.08, 0.05])
+
+
+class TestGroup(unittest.TestCase):
+    def test_order(self):
+        g = Y.adj_group
+        self.assertEqual(g({"f_now": True, "f_count": 2, "st_setsu": 0.30, "nruns": 3}), "F2")
+        self.assertEqual(g({"f_now": True, "f_count": 1, "st_setsu": 0.10, "nruns": 3}), "F1")
+        self.assertEqual(g({"f_now": True, "f_count": None}), "F1")
+        self.assertEqual(g({"f_now": False, "st_setsu": 0.22, "nruns": 2}), "ST遅")
+        self.assertEqual(g({"st_setsu": 0.13, "nruns": 2}), "ST速")
+        self.assertIsNone(g({"st_setsu": 0.30, "nruns": 1}))       # 1走だけでは決めない
+        self.assertIsNone(g({"st_setsu": None, "nruns": 4}))
+        self.assertIsNone(g({"st_setsu": 0.17, "nruns": 4}))
+        self.assertIsNone(g({}))                                     # 初日
+
+
+class TestAdjust(unittest.TestCase):
+    def test_no_group_unchanged(self):
+        cb = combos_from(P1)
+        p1, p2m, p3m, out, g = Y.adjust(cb, lanes())
+        self.assertEqual(g, [None] * 6)
+        self.assertEqual([c for c, _ in out], [c for c, _ in cb])
+        np.testing.assert_allclose([v for _, v in out], [v for _, v in cb], rtol=1e-12)
+        np.testing.assert_allclose(p1, P1, rtol=1e-9)
+        np.testing.assert_allclose(p2m.sum(), 1.0)
+        np.testing.assert_allclose(p3m.sum(), 1.0)
+
+    def test_f2_lowered(self):
+        cb = combos_from(P1)
+        before = {c: v for c, v in cb}
+        p1, p2m, p3m, out, g = Y.adjust(cb, lanes(l6={"f_now": True, "f_count": 2}))
+        self.assertEqual(g[5], "F2")
+        self.assertAlmostEqual(sum(v for _, v in out), 1.0)
+        self.assertLess(p1[5], P1[5] * 0.5)                          # 1着の係数 0.350
+        b3 = sum(v for c, v in cb if "6" in c)
+        a3 = sum(v for c, v in out if "6" in c)
+        self.assertLess(a3, b3)                                      # 3着内も下がる
+        # 6号艇を含まない組どうしの比は変わらない
+        after = {c: v for c, v in out}
+        self.assertAlmostEqual(after["1-2-3"] / after["2-1-3"], before["1-2-3"] / before["2-1-3"])
+        # 確率の大きい順に並べ直してある
+        vs = [v for _, v in out]
+        self.assertEqual(vs, sorted(vs, reverse=True))
+
+    def test_marginals(self):
+        cb = combos_from(P1)
+        p1, p2m, p3m, out, g = Y.adjust(cb, lanes(l1={"st_setsu": 0.25}, l3={"st_setsu": 0.11}))
+        self.assertEqual(g[0], "ST遅")
+        self.assertEqual(g[2], "ST速")
+        e1, e2, e3 = np.zeros(6), np.zeros(6), np.zeros(6)
+        for c, v in out:
+            a, b, d = (int(t) - 1 for t in c.split("-"))
+            e1[a] += v
+            e2[b] += v
+            e3[d] += v
+        np.testing.assert_allclose(p1, e1)
+        np.testing.assert_allclose(p2m, e2)
+        np.testing.assert_allclose(p3m, e3)
+        np.testing.assert_allclose([p1.sum(), p2m.sum(), p3m.sum()], [1, 1, 1])
+        self.assertLess(p1[0], P1[0])
+        self.assertGreater(p1[2], P1[2])
+
+    def test_lane_order_independent(self):
+        """lanes の並びが艇番順でなくても、区分は艇番で当てる"""
+        cb = combos_from(P1)
+        L = lanes(l4={"f_now": True, "f_count": 1})
+        a = Y.adjust(cb, L)
+        b = Y.adjust(cb, list(reversed(L)))
+        self.assertEqual(a[4], b[4])
+        self.assertEqual(a[4][3], "F1")
+        np.testing.assert_allclose(a[0], b[0])
+
+
+class TestFNow(unittest.TestCase):
+    def page(self, runs):
+        x = {"lane": 1, "cls": "A1", "f_count": 2, "n_runs": len(runs), "st_setsu": 0.38,
+             "runs": runs}
+        return {"races": [{"rno": 1, "lanes": [x]}], "day_no": 4, "n_days": 6}
+
+    def test_f_in_runs(self):
+        rows = Y.build_rows(self.page([{"fin": "F"}, {"fin": 5}, {"fin": 3}]), 14, {})
+        x = rows[0]["lanes"][0]
+        self.assertTrue(x["f_now"])
+        self.assertEqual(Y.adj_group(x), "F2")
+
+    def test_no_f(self):
+        rows = Y.build_rows(self.page([{"fin": 4}, {"fin": "L"}, {"fin": 6}]), 14, {})
+        x = rows[0]["lanes"][0]
+        self.assertFalse(x["f_now"])
+        self.assertEqual(Y.adj_group(x), "ST遅")
+
+    def test_no_runs(self):
+        p = self.page([])
+        del p["races"][0]["lanes"][0]["runs"]
+        x = Y.build_rows(p, 14, {})[0]["lanes"][0]
+        self.assertFalse(x["f_now"])
+
+
+if __name__ == "__main__":
+    unittest.main()
