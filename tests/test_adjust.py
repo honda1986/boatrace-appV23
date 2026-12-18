@@ -173,6 +173,61 @@ class TestWhy(unittest.TestCase):
             self.assertEqual(any(z["k"] == "フライング" for z in out[1]), want)
 
 
+class TestForm(unittest.TestCase):
+    """中日の調子の補正（form_group / adjust の FORM / form_reason）"""
+    def test_group(self):
+        g = Y.form_group
+        x = {"tok": 3.5, "n_win": 5.2}
+        self.assertEqual(g(x, 3, 6), "不調")
+        self.assertEqual(g(x, 4, 6), "不調")
+        self.assertIsNone(g(x, 2, 6))                  # 2日目は中日でない
+        self.assertIsNone(g(x, 5, 6))                  # 準優日
+        self.assertIsNone(g(x, 6, 6))                  # 最終日
+        self.assertIsNone(g(x, 3, 3))                  # 3日の節は対象外
+        self.assertIsNone(g(x, None, None))
+        self.assertEqual(g({"tok": 7.0, "n_win": 5.5}, 3, 5), "好調")
+        self.assertIsNone(g({"tok": 6.0, "n_win": 5.5}, 3, 5))
+        self.assertIsNone(g({"tok": None, "n_win": 5.5}, 3, 6))
+        self.assertIsNone(g({"tok": 2.0, "n_win": 5.5, "f_now": True}, 3, 6))   # 今節Fは §40 で扱う
+
+    def test_adjust(self):
+        cb = combos_from(P1)
+        p1, p2m, p3m, out, g = Y.adjust(cb, lanes(l2={"form": "不調"}, l5={"form": "好調"}))
+        self.assertEqual(g, [None] * 6)                # §40 の区分は無い
+        self.assertLess(p1[1], P1[1])
+        self.assertGreater(p1[4], P1[4])
+        self.assertAlmostEqual(sum(v for _, v in out), 1.0)
+        # §40 と掛け算で重なる: ST遅 と 不調 なら ST遅 だけより下がる
+        a = Y.adjust(cb, lanes(l2={"st_setsu": 0.25}))[0][1]
+        b = Y.adjust(cb, lanes(l2={"st_setsu": 0.25, "form": "不調"}))[0][1]
+        self.assertLess(b, a)
+
+    def test_reason(self):
+        self.assertIsNone(Y.form_reason({"form": None}))
+        r = Y.form_reason({"form": "不調", "tok": 3.5, "n_win": 5.2})
+        self.assertEqual((r["k"], r["v"], r["d"]), ("今節得点率", "3.50", -1))
+        self.assertIn("-1.7", r["note"])
+        r = Y.form_reason({"form": "好調", "tok": 7.0, "n_win": 5.5})
+        self.assertEqual(r["d"], 1)
+        W = [{"k": "今節得点率", "v": "3.50", "note": "", "d": 1},
+             {"k": "全国勝率", "v": "5.20", "note": "", "d": 1},
+             {"k": "今節ST", "v": "0.25", "note": "", "d": -1},
+             {"k": "級別", "v": "A2", "note": "", "d": 1}]
+        st = Y.adj_reason({"st_setsu": 0.25}, "ST遅")
+        fr = Y.form_reason({"form": "不調", "tok": 3.5, "n_win": 5.2})
+        w = Y.merge_why(W, [st, fr])
+        self.assertEqual([z["k"] for z in w], ["今節ST", "今節得点率", "全国勝率"])
+        self.assertEqual(w[1]["d"], -1)                # モデルの「▲今節得点率」は消える
+        self.assertIs(Y.merge_why(W, [None, None]), W)
+
+    def test_build_rows(self):
+        x = {"lane": 1, "tokuten": 3.2, "n_win": 5.5, "n_runs": 4, "runs": [{"fin": 5}, {"fin": 6}]}
+        page = {"races": [{"rno": 1, "lanes": [x]}], "day_no": 3, "n_days": 6}
+        self.assertEqual(Y.build_rows(page, 14, {})[0]["lanes"][0]["form"], "不調")
+        page["day_no"] = 2
+        self.assertIsNone(Y.build_rows(page, 14, {})[0]["lanes"][0]["form"])
+
+
 class TestFNow(unittest.TestCase):
     def page(self, runs):
         x = {"lane": 1, "cls": "A1", "f_count": 2, "n_runs": len(runs), "st_setsu": 0.38,
