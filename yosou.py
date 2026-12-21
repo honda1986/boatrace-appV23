@@ -85,26 +85,38 @@ REL = ["n_win", "tok", "m_2ren", "avg_st", "st_setsu", "c_win", "mot_pure"]
 
 # モーター純度(motor.py が Kファイルから作る)
 MOTOR = {}
+MOTOR_DATE = None        # 使っている純度の日付。純度なしなら None（レースの記録に "mp" として残す）
+MOTOR_FILES = ("motor/latest.json", "motor/pc.json")
 
 
-def fetch_motor(path="motor/latest.json"):
-    """登録番号 -> モーター純度。無ければ空(欠損として扱われる)"""
+def _read_motor(path):
     try:
         j = json.load(open(path, encoding="utf-8"))
-        v = {str(k): float(x) for k, x in (j.get("values") or {}).items()}
-        # ★古い純度は「欠測」ではなく「別のモーターの数字」になる（節が変わると選手は別のモーターに乗る）。
-        #   3日より古ければ空欄にする（v24 と同じ。2026-12-17）。PC では v24 が公式から作り直した
-        #   新しい純度を写してくる（v24 の v23pc.py）ので、ふだんはここに当たらない
-        d = str(j.get("date") or "")
+        return str(j.get("date") or ""), {str(k): float(x) for k, x in (j.get("values") or {}).items()}
+    except Exception:
+        return "", {}
+
+
+def fetch_motor(paths=MOTOR_FILES):
+    """(登録番号 -> モーター純度, その日付)。無ければ ({}, None)(欠損として扱われる)。
+    ★motor/pc.json は PC で v24 が公式から作り直した純度（v24 の v23pc.py が写して commit する）。
+      GitHub の夜の回は motor.py が止まった Kファイル（11/17）から作るので古い。2つのうち新しいほうを使う"""
+    d, v = max((_read_motor(p) for p in paths), key=lambda dv: (dv[0], len(dv[1])))
+    if not v or not d:
+        print("モーター純度が取れません")
+        return {}, None
+    # ★古い純度は「欠測」ではなく「別のモーターの数字」になる（節が変わると選手は別のモーターに乗る）。
+    #   3日より古ければ空欄にする（v24 と同じ。2026-12-17）
+    try:
         age = (datetime.now(JST).date() - datetime.strptime(d, "%Y%m%d").date()).days
-        if age > 3:
-            print("★モーター純度が古い（{}、{}日前）ので空欄で予想します".format(d, age))
-            return {}
-        print("モーター純度 {} {}人".format(d, len(v)))
-        return v
-    except Exception as e:
-        print("モーター純度が取れません {}".format(type(e).__name__))
-        return {}
+    except ValueError:
+        print("モーター純度の日付が読めません {}".format(d))
+        return {}, None
+    if age > 3:
+        print("★モーター純度が古い（{}、{}日前）ので空欄で予想します".format(d, age))
+        return {}, None
+    print("モーター純度 {} {}人".format(d, len(v)))
+    return v, d
 
 
 # 勝負レースの基準(34,018レースの検証で決めた絶対値)
@@ -343,10 +355,88 @@ SHONICHI = (0.815, 0.961, 0.935)
 #   43c 江戸川の1号艇: 1着率 実際 46〜48% / v23 51%（江戸川のレースで後半 −0.0069 [−0.0109, −0.0026]）
 TENJI = {1: (1.257, 1.156, 1.074), 2: (1.061, 1.095, 1.069), 3: (0.925, 0.987, 1.026),
          4: (0.877, 0.944, 0.982), 5: (0.804, 0.916, 0.951), 6: (0.703, 0.810, 0.878)}
-TENJI_WIN = 40           # 締切（ネット）までこの分数以内なら直前情報を取る（展示は締切30〜40分前に出る）
+TENJI_WIN = 40           # 締切（ネット）までこの分数以内なら直前情報を取る（展示はネット締切の10〜15分前に出る。§43-3）
 CALIB_EDGES = (0.05, 0.10, 0.20, 0.35, 0.50, 0.65)
 CALIB_K = (1.054, 1.116, 0.977, 0.908, 0.865, 0.932, 1.131)   # 〜5%・5〜10・10〜20・20〜35・35〜50・50〜65・65%〜
 EDO_JCD, EDO1 = 3, (0.796, 0.939, 1.029)                       # 江戸川の1号艇（1着・2着・3着）
+# ★前2節・今節の「相手と枠を加味した成績」（v24 の band_howto.md §44、2026-12-21）。
+#   走ごとの 3着内（1か0）− 市場の3着内確率（確定3連単オッズから）を、前2節（今節より前の2つの節）と今節（前日まで）で平均する。
+#   44b 前2節 6走以上・44c 今節 3走以上で、不調（下位15%）・好調（上位15%）に1着・2着・3着の係数を掛ける（§43 までの後に重ねる）。
+#   事前登録の検証では、後半の3連単の対数損失 44b −0.00015・44c −0.00051 と良くなる向きだが区間が0をまたいで不合格。
+#   ユーザーの判断（少しでも良くなるなら入れる）で入れた。係数は全期間で2つ一緒に決め直したもの。
+#   材料は v24 の form.py が毎朝作る form/latest.json（v24 の v23pc.py が写して commit する）
+FORM_FILE = "form/latest.json"
+P2_LO, P2_HI, P2_MIN = -0.107, 0.117, 6
+NOW_LO, NOW_HI, NOW_MIN = -0.190, 0.215, 3
+P2K = {"不調": (1.029, 1.004, 0.989), "好調": (1.017, 1.048, 1.023)}
+NOWK = {"不調": (0.912, 0.931, 0.953), "好調": (1.000, 1.041, 1.055)}
+FORM_GAP = 2             # 同じ場でこの日数以内の間なら同じ節（form.py の GAP と同じ）
+FORM_MAX_AGE = 2         # form の最後の日がこの日数より古ければ使わない（今節が抜けるため）
+FORM_COVER_MIN = 60      # 切れ目なくそろっている日数がこれより短ければ使わない（前2節が抜けるため）
+RACERS = {}
+FORM_DATE = None         # 使っている form の日付。無ければ None（レースの記録に "fm" として残す）
+
+
+def fetch_form(path=FORM_FILE, today=None):
+    """(登録番号 -> 直近の節 [[場, 初日, 最終日, 走数, 合計], ...], その日付)。古い・欠けていれば ({}, None)"""
+    try:
+        j = json.load(open(path, encoding="utf-8"))
+        d = str(j.get("date") or "")
+        age = ((today or datetime.now(JST).date()) - datetime.strptime(d, "%Y%m%d").date()).days
+    except Exception:
+        print("前節・今節の成績が取れません")
+        return {}, None
+    if age > FORM_MAX_AGE or (j.get("cover") or 0) < FORM_COVER_MIN or not j.get("racers"):
+        print("★前節・今節の成績が古いか欠けている（{}、{}日前、そろっている日数 {}）ので使いません".format(
+            d, age, j.get("cover")))
+        return {}, None
+    print("前節・今節の成績 {} {}人".format(d, len(j["racers"])))
+    return j["racers"], d
+
+
+def _dord(d):
+    d = int(d)
+    return datetime(d // 10000, d // 100 % 100, d % 100).toordinal()
+
+
+def form_lookup(blocks, jcd, date):
+    """直近の節と今日の場・日付 → (前2節の平均, 走数, 今節の平均, 走数)。
+    最後の節が同じ場で FORM_GAP 日以内なら今節の続き（前2節はその前の2つ）、そうでなければ今日が新しい節の初日"""
+    if not blocks:
+        return None, 0, None, 0
+    last = blocks[-1]
+    gap = _dord(date) - _dord(last[2])
+    if int(last[0]) == int(jcd) and 0 < gap <= FORM_GAP:
+        cur, prev = last, blocks[-3:-1]
+    else:
+        cur, prev = None, blocks[-2:]
+    n2 = sum(b[3] for b in prev)
+    s2 = sum(b[4] for b in prev)
+    return (s2 / n2 if n2 else None), n2, (cur[4] / cur[3] if cur and cur[3] else None), (cur[3] if cur else 0)
+
+
+def form2_groups(x, jcd, date):
+    """選手の前2節（44b）・今節（44c）の区分。(前2節の区分, 平均, 今節の区分, 平均)"""
+    p2, n2, nw, nn = form_lookup(RACERS.get(str(x.get("toban"))), jcd, date)
+    g2 = gn = None
+    if p2 is not None and n2 >= P2_MIN:
+        g2 = "不調" if p2 <= P2_LO else ("好調" if p2 >= P2_HI else None)
+    if nw is not None and nn >= NOW_MIN:
+        gn = "不調" if nw <= NOW_LO else ("好調" if nw >= NOW_HI else None)
+    return g2, p2, gn, nw
+
+
+def form2_reason(x):
+    """前2節・今節の補正の理由（0〜2行）"""
+    out = []
+    for key, val, lab in (("p2g", "p2r", "前2節"), ("nowg", "nowr", "今節")):
+        g = x.get(key)
+        if g in ("不調", "好調"):
+            up = g == "好調"
+            out.append({"k": f"{lab}(相手と枠を加味)", "v": f"{x[val]:+.2f}",
+                        "note": f"3着内が市場の見込みより{'多い' if up else '少ない'}({g})・補正で{'上げた' if up else '下げた'}",
+                        "d": 1 if up else -1})
+    return out
 
 
 def adj_group(x):
@@ -418,12 +508,16 @@ def parse_tenji(html):
 
 def adjust(combos, lanes, jcd=None):
     """cascade の [(組, 確率)] に補正を掛ける → (1着, 2着, 3着の確率, 組, 区分)。
-    §40 今節F・今節ST、§42 中日の調子・初日の1号艇、§43 1着確率の当て直し・江戸川の1号艇・展示タイム（trank があれば）"""
+    §40 今節F・今節ST、§42 中日の調子・初日の1号艇、§43 1着確率の当て直し・江戸川の1号艇・展示タイム（trank があれば）、
+    §44 前2節・今節の相手と枠を加味した成績（p2g・nowg があれば）"""
     g = [None] * 6
     fm = [None] * 6
     sh = [False] * 6
     tr = [None] * 6
+    p2g, nwg = [None] * 6, [None] * 6
     for x in lanes:
+        p2g[int(x["lane"]) - 1] = x.get("p2g")      # 前2節（§44b。main で決める）
+        nwg[int(x["lane"]) - 1] = x.get("nowg")     # 今節（§44c）
         g[int(x["lane"]) - 1] = adj_group(x)
         fm[int(x["lane"]) - 1] = x.get("form")      # 中日の調子（build_rows で決める）
         sh[int(x["lane"]) - 1] = bool(x.get("shonichi"))   # 初日の1号艇（build_rows で決める）
@@ -459,6 +553,20 @@ def adjust(combos, lanes, jcd=None):
         out2.append((c, v * k))
     s = sum(v for _, v in out2)
     out = [(c, v / s) for c, v in out2]
+    # §44 前2節・今節（相手と枠を加味）。検証と同じく §43 までの後に掛ける
+    if any(z for z in p2g + nwg):
+        out3 = []
+        for c, v in out:
+            k = 1.0
+            for pos, t in enumerate(c.split("-")):
+                b = int(t) - 1
+                if p2g[b] in P2K:
+                    k *= P2K[p2g[b]][pos]
+                if nwg[b] in NOWK:
+                    k *= NOWK[nwg[b]][pos]
+            out3.append((c, v * k))
+        s = sum(v for _, v in out3)
+        out = [(c, v / s) for c, v in out3]
     out.sort(key=lambda z: -z[1])
     p1, p2m, p3m = np.zeros(6), np.zeros(6), np.zeros(6)
     for c, v in out:
@@ -479,6 +587,27 @@ def redo_for_adj(keep, date, now):
     if date != now.strftime("%Y%m%d"):
         return False
     if keep.get("result") or keep.get("shobu") or keep.get("notified") or keep.get("notified_final"):
+        return False
+    left = mins_left(keep.get("net") or keep.get("close"), now)
+    return left is not None and left >= 1
+
+
+def redo_for_motor(keep, date, now):
+    """モーター純度・前節の成績（§44）が無い・古いときに作った当日の予想を、いまのもので作り直してよいか。
+    ★GitHub の夜の回（PC が止まる 0時すぎ）がその日の予想を純度なしで作り、PC はそれを一日中
+      引き継いでいた（2026-12-21 に見つけた）。純度なしだと3連単の対数損失が +0.017 悪い（§44-3）。
+      前節の成績も、夜の回では前日の分がまだ入っていない（朝 v24 が作り直す）。
+    作り直すのは まだ締切前・結果なし・本命の通知を出していない・展示を入れていない レース。
+    保険の通知と淡水の印は引き継ぐ（勝負はオッズを取り直して決め直す）"""
+    if not keep.get("boats"):
+        return False
+    old_m = bool(MOTOR_DATE) and str(keep.get("mp") or "") < MOTOR_DATE
+    old_f = bool(FORM_DATE) and str(keep.get("fm") or "") < FORM_DATE
+    if not (old_m or old_f):
+        return False                      # いまと同じか新しいもので作った
+    if date != now.strftime("%Y%m%d"):
+        return False
+    if keep.get("result") or keep.get("notified_final") or keep.get("tenji"):
         return False
     left = mins_left(keep.get("net") or keep.get("close"), now)
     return left is not None and left >= 1
@@ -868,8 +997,9 @@ def main():
     sess.headers.update(UA)
     sess.mount("https://", requests.adapters.HTTPAdapter(
         pool_connections=8, pool_maxsize=8))
-    global MOTOR
-    MOTOR = fetch_motor()
+    global MOTOR, MOTOR_DATE, RACERS, FORM_DATE
+    MOTOR, MOTOR_DATE = fetch_motor()
+    RACERS, FORM_DATE = fetch_form()
     keep_last_day(args, date)
     prev_doc = load_prev(args, date)
     rec = load_record(args)
@@ -945,6 +1075,7 @@ def main():
 
     # 3) 予想
     venues = []
+    n_motor = 0
     for jcd, page in open_v:
         sc = scheds.get(jcd)
         races = []
@@ -964,7 +1095,9 @@ def main():
                 rk = tenji_rank(tj)
                 for x in race["lanes"]:
                     x["tenji"], x["trank"] = tj.get(int(x["lane"])), rk.get(int(x["lane"]))
-            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"], jcd)   # ★補正（§40・§42・§43）
+            for x in race["lanes"]:             # ★前2節・今節（相手と枠を加味、§44）
+                x["p2g"], x["p2r"], x["nowg"], x["nowr"] = form2_groups(x, jcd, date)
+            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"], jcd)   # ★補正（§40・§42・§43・§44）
             keep = prev.get((jcd, race["rno"]))
             carry = None
             # 深夜など、コース別がまだ公開されていない時間に取った記録は
@@ -984,6 +1117,9 @@ def main():
                         keep = None          # combos が無い版は作り直す
                 if keep and redo_for_adj(keep, date, now):
                     keep = None              # ★補正（ADJ）の前に作った予想は、まだ手を付けていなければ作り直す
+                if keep and redo_for_motor(keep, date, now):
+                    carry, keep = keep, None   # ★純度・前節の成績なしで作った予想を作り直す。通知の記録だけ引き継ぐ
+                    n_motor += 1
                 if keep and tj:
                     carry, keep = keep, None   # ★展示を入れて作り直す。通知の記録だけ引き継ぐ
                 if keep:
@@ -1004,9 +1140,10 @@ def main():
                               "m2": x.get("m_2ren"),
                               "why": merge_why(why[i], [adj_reason(x, grp[int(x["lane"]) - 1]),
                                                         form_reason(x), shonichi_reason(x),
-                                                        tenji_reason(x)]),
+                                                        tenji_reason(x), *form2_reason(x)]),
                               "adj": grp[int(x["lane"]) - 1], "form": x.get("form"),
-                              "tenji": x.get("tenji"), "trank": x.get("trank")})
+                              "tenji": x.get("tenji"), "trank": x.get("trank"),
+                              "p2g": x.get("p2g"), "nowg": x.get("nowg")})
             top = int(np.argmax(p))
             races.append({
                 "rno": race["rno"], "name": race["name"],
@@ -1023,6 +1160,8 @@ def main():
                 "cand": bool(sum(v for _, v in combos[:8]) >= SHOBU_TH),
                 "shobu": False,          # オッズを見てから確定する
                 "notified": False,
+                "mp": MOTOR_DATE,        # 使ったモーター純度の日付（純度なしなら None。redo_for_motor が見る）
+                "fm": FORM_DATE,         # 使った前節・今節の成績の日付（§44。無ければ None）
             })
             if tj:
                 races[-1]["tenji"] = True     # 展示を入れた（次の回からはそのまま引き継ぐ）
@@ -1045,6 +1184,10 @@ def main():
         if v.get("jcd") not in got and v.get("races"):
             venues.append(v)
             print(f"  {v.get('venue')} は取れなかったので前回の分を残します")
+
+    if n_motor:
+        print(f"モーター純度・前節の成績が無い・古いときの予想を作り直しました {n_motor}レース"
+              f"（純度 {MOTOR_DATE}・前節 {FORM_DATE}）")
 
     # 4) 結果を入れる(払戻金一覧の1ページで全場ぶん)
     #    rank が無い古い記録は、保存済みの結果から補完する

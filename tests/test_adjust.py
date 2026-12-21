@@ -342,3 +342,119 @@ class TestFNow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMotor(unittest.TestCase):
+    """モーター純度: 新しいほうのファイルを使う・純度なしで作った当日の予想を作り直す（redo_for_motor）"""
+    NOW = Y.datetime(2026, 12, 21, 8, 0, tzinfo=Y.JST)
+
+    def write(self, d, name, date, n):
+        import json, os
+        p = os.path.join(d, name)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"date": date, "values": {str(4000 + i): 0.1 * i for i in range(n)}}, f)
+        return p
+
+    def test_newer_file(self):
+        import tempfile
+        today = Y.datetime.now(Y.JST).strftime("%Y%m%d")
+        with tempfile.TemporaryDirectory() as d:
+            old = self.write(d, "latest.json", "20261117", 900)      # GitHub の motor.py が作る古いもの
+            new = self.write(d, "pc.json", today, 800)                # PC が写した新しいもの
+            v, md = Y.fetch_motor((old, new))
+            self.assertEqual((md, len(v)), (today, 800))
+            v, md = Y.fetch_motor((old,))                             # 古いものしかない → 空欄
+            self.assertEqual((v, md), ({}, None))
+            v, md = Y.fetch_motor((d + "/none.json",))
+            self.assertEqual((v, md), ({}, None))
+
+    def race(self, **kw):
+        r = {"net": "10:30", "close": "10:33", "boats": [{"lane": i, "p": 0.1, "adj": None} for i in range(1, 7)],
+             "shobu": False, "notified": False}
+        r.update(kw)
+        return r
+
+    def test_redo(self):
+        f = Y.redo_for_motor
+        with mock.patch.object(Y, "MOTOR_DATE", "20261221"):
+            self.assertTrue(f(self.race(), "20261221", self.NOW))                     # 純度なし（古い記録）
+            self.assertTrue(f(self.race(mp=None), "20261221", self.NOW))
+            self.assertTrue(f(self.race(mp="20261220"), "20261221", self.NOW))       # 古い純度
+            self.assertTrue(f(self.race(shobu=True, notified=True), "20261221", self.NOW))   # 保険だけ → 作り直す
+            self.assertFalse(f(self.race(mp="20261221"), "20261221", self.NOW))      # 同じ純度
+            self.assertFalse(f(self.race(notified_final=True), "20261221", self.NOW))
+            self.assertFalse(f(self.race(result={"hit": "1-2-3"}), "20261221", self.NOW))
+            self.assertFalse(f(self.race(tenji=True), "20261221", self.NOW))
+            self.assertFalse(f(self.race(net="08:00"), "20261221", self.NOW))       # 締切が過ぎた
+            self.assertFalse(f(self.race(), "20261220", self.NOW))                  # 別の日
+            self.assertFalse(f(self.race(boats=[]), "20261221", self.NOW))
+        with mock.patch.object(Y, "MOTOR_DATE", None):                              # いま純度が無い
+            self.assertFalse(f(self.race(), "20261221", self.NOW))
+
+
+class TestSec44(unittest.TestCase):
+    """§44 前2節・今節（相手と枠を加味）"""
+    B = [[5, 20261201, 20261206, 12, -2.0], [12, 20261210, 20261215, 10, 1.5], [5, 20261219, 20261220, 4, 1.0]]
+
+    def test_lookup(self):
+        # 最後の節（江戸川ではない 5場、12/19〜12/20）の続き: 今節 = 最後の節、前2節 = その前の2つ
+        p2, n2, nw, nn = Y.form_lookup(self.B, 5, "20261221")
+        self.assertEqual((n2, nn), (22, 4))
+        self.assertAlmostEqual(p2, -0.5 / 22)
+        self.assertAlmostEqual(nw, 0.25)
+        # 別の場、または3日以上あいた → 今日が新しい節の初日。前2節 = 最後の2つ
+        for j, d in ((6, "20261221"), (5, "20261224")):
+            p2, n2, nw, nn = Y.form_lookup(self.B, j, d)
+            self.assertEqual((n2, nn, nw), (14, 0, None))
+            self.assertAlmostEqual(p2, 2.5 / 14)
+        self.assertEqual(Y.form_lookup(None, 5, "20261221"), (None, 0, None, 0))
+
+    def test_groups(self):
+        racers = {"4001": [[5, 20261201, 20261206, 6, -1.0], [12, 20261210, 20261215, 6, -0.5],
+                           [5, 20261219, 20261220, 3, 0.9]],
+                  "4002": [[5, 20261219, 20261220, 2, -1.0]]}
+        with mock.patch.object(Y, "RACERS", racers):
+            g2, p2, gn, nw = Y.form2_groups({"toban": 4001}, 5, "20261221")
+            self.assertEqual((g2, gn), ("不調", "好調"))            # −0.125 ≤ −0.107 / 0.30 ≥ 0.215
+            self.assertEqual(Y.form2_groups({"toban": 4002}, 5, "20261221")[0::2], (None, None))   # 走数が足りない
+            self.assertEqual(Y.form2_groups({"toban": 9999}, 5, "20261221")[0::2], (None, None))
+            x = {"p2g": g2, "p2r": p2, "nowg": gn, "nowr": nw}
+            r = Y.form2_reason(x)
+            self.assertEqual([z["d"] for z in r], [-1, 1])
+            self.assertEqual(r[0]["k"], "前2節(相手と枠を加味)")
+
+    def test_adjust(self):
+        combos = [("-".join(map(str, c)), 1 / 120) for c in itertools.permutations(range(1, 7), 3)]
+        lanes = [{"lane": i} for i in range(1, 7)]
+        base = Y.adjust(combos, lanes)[0]
+        up = [dict(x, nowg="好調" if x["lane"] == 3 else None, p2g="不調" if x["lane"] == 5 else None) for x in lanes]
+        p1 = Y.adjust(combos, up)[0]
+        self.assertGreater(p1[4] / base[4], 1.0)       # 前2節の不調の1着は 1.029（2着・3着が下がるので相対的に上がる）
+        out = dict(Y.adjust(combos, up)[3])
+        ref = {c: v * np.prod([(Y.NOWK["好調"][k] if int(t) == 3 else 1) * (Y.P2K["不調"][k] if int(t) == 5 else 1)
+                              for k, t in enumerate(c.split("-"))]) for c, v in Y.adjust(combos, lanes)[3]}
+        s = sum(ref.values())
+        for c in ref:
+            self.assertAlmostEqual(out[c], ref[c] / s, places=9)   # §43 までの後に掛けて合計1に戻す（検証と同じ）
+
+    def test_fetch(self):
+        import json, tempfile
+        today = Y.datetime(2026, 12, 21).date()
+        with tempfile.TemporaryDirectory() as d:
+            p = d + "/latest.json"
+            for doc, want in (({"date": "20261220", "cover": 400, "racers": {"1": []}}, "20261220"),
+                              ({"date": "20261217", "cover": 400, "racers": {"1": []}}, None),   # 古い
+                              ({"date": "20261220", "cover": 10, "racers": {"1": []}}, None)):   # 取り戻しの途中
+                with open(p, "w") as f:
+                    json.dump(doc, f)
+                self.assertEqual(Y.fetch_form(p, today)[1], want)
+            self.assertEqual(Y.fetch_form(d + "/none.json", today), ({}, None))
+
+    def test_redo(self):
+        now = Y.datetime(2026, 12, 21, 8, 0, tzinfo=Y.JST)
+        r = {"net": "10:30", "boats": [{"lane": 1}], "mp": "20261221", "fm": "20261219"}
+        with mock.patch.object(Y, "MOTOR_DATE", "20261221"), mock.patch.object(Y, "FORM_DATE", "20261220"):
+            self.assertTrue(Y.redo_for_motor(r, "20261221", now))                    # 前節の成績が新しくなった
+            self.assertFalse(Y.redo_for_motor(dict(r, fm="20261220"), "20261221", now))
+        with mock.patch.object(Y, "MOTOR_DATE", "20261221"), mock.patch.object(Y, "FORM_DATE", None):
+            self.assertFalse(Y.redo_for_motor(r, "20261221", now))                   # いま前節の成績が無い
