@@ -85,26 +85,38 @@ REL = ["n_win", "tok", "m_2ren", "avg_st", "st_setsu", "c_win", "mot_pure"]
 
 # モーター純度(motor.py が Kファイルから作る)
 MOTOR = {}
+MOTOR_DATE = None        # 使っている純度の日付。純度なしなら None（レースの記録に "mp" として残す）
+MOTOR_FILES = ("motor/latest.json", "motor/pc.json")
 
 
-def fetch_motor(path="motor/latest.json"):
-    """登録番号 -> モーター純度。無ければ空(欠損として扱われる)"""
+def _read_motor(path):
     try:
         j = json.load(open(path, encoding="utf-8"))
-        v = {str(k): float(x) for k, x in (j.get("values") or {}).items()}
-        # ★古い純度は「欠測」ではなく「別のモーターの数字」になる（節が変わると選手は別のモーターに乗る）。
-        #   3日より古ければ空欄にする（v24 と同じ。2026-12-17）。PC では v24 が公式から作り直した
-        #   新しい純度を写してくる（v24 の v23pc.py）ので、ふだんはここに当たらない
-        d = str(j.get("date") or "")
+        return str(j.get("date") or ""), {str(k): float(x) for k, x in (j.get("values") or {}).items()}
+    except Exception:
+        return "", {}
+
+
+def fetch_motor(paths=MOTOR_FILES):
+    """(登録番号 -> モーター純度, その日付)。無ければ ({}, None)(欠損として扱われる)。
+    ★motor/pc.json は PC で v24 が公式から作り直した純度（v24 の v23pc.py が写して commit する）。
+      GitHub の夜の回は motor.py が止まった Kファイル（11/17）から作るので古い。2つのうち新しいほうを使う"""
+    d, v = max((_read_motor(p) for p in paths), key=lambda dv: (dv[0], len(dv[1])))
+    if not v or not d:
+        print("モーター純度が取れません")
+        return {}, None
+    # ★古い純度は「欠測」ではなく「別のモーターの数字」になる（節が変わると選手は別のモーターに乗る）。
+    #   3日より古ければ空欄にする（v24 と同じ。2026-12-17）
+    try:
         age = (datetime.now(JST).date() - datetime.strptime(d, "%Y%m%d").date()).days
-        if age > 3:
-            print("★モーター純度が古い（{}、{}日前）ので空欄で予想します".format(d, age))
-            return {}
-        print("モーター純度 {} {}人".format(d, len(v)))
-        return v
-    except Exception as e:
-        print("モーター純度が取れません {}".format(type(e).__name__))
-        return {}
+    except ValueError:
+        print("モーター純度の日付が読めません {}".format(d))
+        return {}, None
+    if age > 3:
+        print("★モーター純度が古い（{}、{}日前）ので空欄で予想します".format(d, age))
+        return {}, None
+    print("モーター純度 {} {}人".format(d, len(v)))
+    return v, d
 
 
 # 勝負レースの基準(34,018レースの検証で決めた絶対値)
@@ -479,6 +491,24 @@ def redo_for_adj(keep, date, now):
     if date != now.strftime("%Y%m%d"):
         return False
     if keep.get("result") or keep.get("shobu") or keep.get("notified") or keep.get("notified_final"):
+        return False
+    left = mins_left(keep.get("net") or keep.get("close"), now)
+    return left is not None and left >= 1
+
+
+def redo_for_motor(keep, date, now):
+    """モーター純度なし・古い純度で作った当日の予想を、いまの純度で作り直してよいか。
+    ★GitHub の夜の回（PC が止まる 0時すぎ）がその日の予想を純度なしで作り、PC はそれを一日中
+      引き継いでいた（2026-12-21 に見つけた）。純度なしだと3連単の対数損失が +0.017 悪い（§44-3）。
+    作り直すのは まだ締切前・結果なし・本命の通知を出していない・展示を入れていない レース。
+    保険の通知と淡水の印は引き継ぐ（勝負はオッズを取り直して決め直す）"""
+    if not MOTOR_DATE or not keep.get("boats"):
+        return False
+    if str(keep.get("mp") or "") >= MOTOR_DATE:
+        return False                      # いまと同じか新しい純度で作った
+    if date != now.strftime("%Y%m%d"):
+        return False
+    if keep.get("result") or keep.get("notified_final") or keep.get("tenji"):
         return False
     left = mins_left(keep.get("net") or keep.get("close"), now)
     return left is not None and left >= 1
@@ -868,8 +898,8 @@ def main():
     sess.headers.update(UA)
     sess.mount("https://", requests.adapters.HTTPAdapter(
         pool_connections=8, pool_maxsize=8))
-    global MOTOR
-    MOTOR = fetch_motor()
+    global MOTOR, MOTOR_DATE
+    MOTOR, MOTOR_DATE = fetch_motor()
     keep_last_day(args, date)
     prev_doc = load_prev(args, date)
     rec = load_record(args)
@@ -945,6 +975,7 @@ def main():
 
     # 3) 予想
     venues = []
+    n_motor = 0
     for jcd, page in open_v:
         sc = scheds.get(jcd)
         races = []
@@ -984,6 +1015,9 @@ def main():
                         keep = None          # combos が無い版は作り直す
                 if keep and redo_for_adj(keep, date, now):
                     keep = None              # ★補正（ADJ）の前に作った予想は、まだ手を付けていなければ作り直す
+                if keep and redo_for_motor(keep, date, now):
+                    carry, keep = keep, None   # ★純度なしで作った予想を作り直す。通知の記録だけ引き継ぐ
+                    n_motor += 1
                 if keep and tj:
                     carry, keep = keep, None   # ★展示を入れて作り直す。通知の記録だけ引き継ぐ
                 if keep:
@@ -1023,6 +1057,7 @@ def main():
                 "cand": bool(sum(v for _, v in combos[:8]) >= SHOBU_TH),
                 "shobu": False,          # オッズを見てから確定する
                 "notified": False,
+                "mp": MOTOR_DATE,        # 使ったモーター純度の日付（純度なしなら None。redo_for_motor が見る）
             })
             if tj:
                 races[-1]["tenji"] = True     # 展示を入れた（次の回からはそのまま引き継ぐ）
@@ -1045,6 +1080,9 @@ def main():
         if v.get("jcd") not in got and v.get("races"):
             venues.append(v)
             print(f"  {v.get('venue')} は取れなかったので前回の分を残します")
+
+    if n_motor:
+        print(f"モーター純度なし・古い純度で作った予想を作り直しました {n_motor}レース（純度 {MOTOR_DATE}）")
 
     # 4) 結果を入れる(払戻金一覧の1ページで全場ぶん)
     #    rank が無い古い記録は、保存済みの結果から補完する

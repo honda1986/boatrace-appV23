@@ -342,3 +342,51 @@ class TestFNow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMotor(unittest.TestCase):
+    """モーター純度: 新しいほうのファイルを使う・純度なしで作った当日の予想を作り直す（redo_for_motor）"""
+    NOW = Y.datetime(2026, 12, 21, 8, 0, tzinfo=Y.JST)
+
+    def write(self, d, name, date, n):
+        import json, os
+        p = os.path.join(d, name)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"date": date, "values": {str(4000 + i): 0.1 * i for i in range(n)}}, f)
+        return p
+
+    def test_newer_file(self):
+        import tempfile
+        today = Y.datetime.now(Y.JST).strftime("%Y%m%d")
+        with tempfile.TemporaryDirectory() as d:
+            old = self.write(d, "latest.json", "20261117", 900)      # GitHub の motor.py が作る古いもの
+            new = self.write(d, "pc.json", today, 800)                # PC が写した新しいもの
+            v, md = Y.fetch_motor((old, new))
+            self.assertEqual((md, len(v)), (today, 800))
+            v, md = Y.fetch_motor((old,))                             # 古いものしかない → 空欄
+            self.assertEqual((v, md), ({}, None))
+            v, md = Y.fetch_motor((d + "/none.json",))
+            self.assertEqual((v, md), ({}, None))
+
+    def race(self, **kw):
+        r = {"net": "10:30", "close": "10:33", "boats": [{"lane": i, "p": 0.1, "adj": None} for i in range(1, 7)],
+             "shobu": False, "notified": False}
+        r.update(kw)
+        return r
+
+    def test_redo(self):
+        f = Y.redo_for_motor
+        with mock.patch.object(Y, "MOTOR_DATE", "20261221"):
+            self.assertTrue(f(self.race(), "20261221", self.NOW))                     # 純度なし（古い記録）
+            self.assertTrue(f(self.race(mp=None), "20261221", self.NOW))
+            self.assertTrue(f(self.race(mp="20261220"), "20261221", self.NOW))       # 古い純度
+            self.assertTrue(f(self.race(shobu=True, notified=True), "20261221", self.NOW))   # 保険だけ → 作り直す
+            self.assertFalse(f(self.race(mp="20261221"), "20261221", self.NOW))      # 同じ純度
+            self.assertFalse(f(self.race(notified_final=True), "20261221", self.NOW))
+            self.assertFalse(f(self.race(result={"hit": "1-2-3"}), "20261221", self.NOW))
+            self.assertFalse(f(self.race(tenji=True), "20261221", self.NOW))
+            self.assertFalse(f(self.race(net="08:00"), "20261221", self.NOW))       # 締切が過ぎた
+            self.assertFalse(f(self.race(), "20261220", self.NOW))                  # 別の日
+            self.assertFalse(f(self.race(boats=[]), "20261221", self.NOW))
+        with mock.patch.object(Y, "MOTOR_DATE", None):                              # いま純度が無い
+            self.assertFalse(f(self.race(), "20261221", self.NOW))
