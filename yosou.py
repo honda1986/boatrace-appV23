@@ -201,9 +201,32 @@ COMBOS = [f"{a}-{b}-{c}" for a in range(1, 7) for b in range(1, 7) if b != a
 CIX = {c: i for i, c in enumerate(COMBOS)}
 
 
+def place_odds3t(flat):
+    """行の順に並んだ120個（20行×1着6ブロック）を組番に割り当てる"""
+    out = [None] * 120
+    for i, v in enumerate(flat):
+        r, g = divmod(i, 6)
+        first = g + 1
+        others = [b for b in range(1, 7) if b != first]
+        second = others[r // 4]
+        third = [b for b in others if b != second][r % 4]
+        out[CIX[f"{first}-{second}-{third}"]] = v
+    return None if any(x is None for x in out) else out
+
+
 def parse_odds3t(html):
-    """3連単120点。1着ごとに6ブロック×20行。並び順から組番を復元する。"""
+    """3連単120点。1着ごとに6ブロック×20行。並び順から組番を復元する。
+    ★オッズのセル（td.oddsPoint）をクラスで拾う。公式は1000倍以上を「1234」と小数点なしで出すので、
+      小数点つきの数字だけを拾っていた前の読み方では、1000倍以上の組が1つでもあると全部捨てていた。
+      勝負の候補（本命が堅いレース）はほとんどがそれで、朝のオッズのまま判定していた（2026-12-24 に見つけた）"""
     soup = BeautifulSoup(html, "html.parser")
+    cells = [td.get_text(strip=True).replace(",", "") for td in soup.find_all("td")
+             if any("oddsPoint" in c for c in (td.get("class") or []))]
+    if len(cells) == 120:
+        if not all(re.fullmatch(r"\d+(\.\d+)?", x) for x in cells):
+            return None                       # 欠場など、数字でないものがある
+        return place_odds3t([float(x) for x in cells])
+    # 予備: クラスで拾えないときは数字の見た目から（1000倍以上があると読めない）
     best, tb = 0, None
     for t in soup.find_all("table"):
         k = len(re.findall(r">\s*\d+\.\d\s*<", str(t)))
@@ -219,15 +242,7 @@ def parse_odds3t(html):
             rows.append(v)
     if len(rows) != 20:
         return None
-    out = [None] * 120
-    for r, vals in enumerate(rows):
-        for g, v in enumerate(vals):
-            first = g + 1
-            others = [b for b in range(1, 7) if b != first]
-            second = others[r // 4]
-            third = [b for b in others if b != second][r % 4]
-            out[CIX[f"{first}-{second}-{third}"]] = v
-    return None if any(x is None for x in out) else out
+    return place_odds3t([v for vals in rows for v in vals])
 
 
 def fetch_odds3t(sess, jcd, rno, date):
