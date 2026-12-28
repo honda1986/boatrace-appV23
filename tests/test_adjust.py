@@ -458,3 +458,52 @@ class TestSec44(unittest.TestCase):
             self.assertFalse(Y.redo_for_motor(dict(r, fm="20261220"), "20261221", now))
         with mock.patch.object(Y, "MOTOR_DATE", "20261221"), mock.patch.object(Y, "FORM_DATE", None):
             self.assertFalse(Y.redo_for_motor(r, "20261221", now))                   # いま前節の成績が無い
+
+
+class TestSec48(unittest.TestCase):
+    """§48 スロー・ダッシュ別の得意（過去1年）"""
+    REC = {"4001": [50, 5.0, 40, -4.0],      # スロー +0.10・ダッシュ −0.10
+           "4002": [29, 5.0, 40, -4.0]}      # スローの走数が足りない
+
+    def test_values(self):
+        with mock.patch.object(Y, "SDREC", self.REC):
+            for lane, want in ((1, (0.1, -0.1)), (3, (0.1, -0.1)), (4, (-0.1, 0.1)), (6, (-0.1, 0.1))):
+                np.testing.assert_allclose(Y.sd_values({"toban": 4001, "lane": lane}), want)   # (同じ起こし, 違う起こし)
+            self.assertIsNone(Y.sd_values({"toban": 4002, "lane": 1}))
+            self.assertIsNone(Y.sd_values({"toban": 9999, "lane": 1}))
+
+    def test_adjust(self):
+        combos = [("-".join(map(str, c)), 1 / 120) for c in itertools.permutations(range(1, 7), 3)]
+        lanes = [{"lane": i} for i in range(1, 7)]
+        base = Y.adjust(combos, lanes)
+        L = [dict(x, sd={2: (0.1, -0.1), 5: (-0.1, 0.1)}.get(x["lane"])) for x in lanes]
+        got = Y.adjust(combos, L)
+        self.assertGreater(got[0][1], base[0][1])      # スローが得意な2号艇は上がる
+        self.assertLess(got[0][4], base[0][4])         # スローが得意（ダッシュが苦手）な5号艇は下がる
+        k2 = [Y.SD_SAME[k] * (0.1 + 0.0041) + Y.SD_OTHER[k] * (-0.1 - 0.0209) for k in range(3)]
+        k5 = [Y.SD_SAME[k] * (-0.1 - 0.0149) + Y.SD_OTHER[k] * (0.1 + 0.0107) for k in range(3)]
+        ref = {c: v * np.exp(sum({"2": k2, "5": k5}.get(t, (0, 0, 0))[k] for k, t in enumerate(c.split("-")))) for c, v in base[3]}
+        s = sum(ref.values())
+        for c, v in got[3]:
+            self.assertAlmostEqual(v, ref[c] / s, places=9)
+        self.assertAlmostEqual(sum(v for _, v in got[3]), 1.0)
+
+    def test_reason(self):
+        r = Y.sd_reason({"lane": 5, "sd": (-0.1, 0.1)})
+        self.assertEqual((r["v"], r["d"]), ("スローが得意", -1))
+        self.assertIn("スロー+10・ダッシュ-10", r["note"])
+        self.assertEqual(Y.sd_reason({"lane": 2, "sd": (0.1, -0.1)})["d"], 1)
+        self.assertIsNone(Y.sd_reason({"lane": 2, "sd": (0.05, 0.0)}))     # 差が小さい
+        self.assertIsNone(Y.sd_reason({"lane": 2, "sd": None}))
+
+    def test_fetch(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = d + "/latest.json"
+            for doc, n in (({"sd": self.REC, "sd_days": 364}, 2), ({"sd": self.REC, "sd_days": 40}, 0), ({"racers": {}}, 0)):
+                with open(p, "w") as f:
+                    json.dump(doc, f)
+                with mock.patch.object(Y, "FORM_DATE", "20261227"):
+                    self.assertEqual(len(Y.fetch_sd(p)), n)
+                with mock.patch.object(Y, "FORM_DATE", None):               # form が古くて使えない日は使わない
+                    self.assertEqual(Y.fetch_sd(p), {})

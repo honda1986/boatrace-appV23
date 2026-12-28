@@ -25,6 +25,7 @@ yosou.py -- 当日の全レースについて、各艇の1着確率を出す
 
 import argparse
 import json
+import math
 import os
 import re
 import time
@@ -390,6 +391,18 @@ FORM_MAX_AGE = 2         # form の最後の日がこの日数より古ければ
 FORM_COVER_MIN = 60      # 切れ目なくそろっている日数がこれより短ければ使わない（前2節が抜けるため）
 RACERS = {}
 FORM_DATE = None         # 使っている form の日付。無ければ None（レースの記録に "fm" として残す）
+# ★スロー・ダッシュ別の得意（v24 の band_howto.md §48、2026-12-28）。
+#   過去1年の (3着内 − 進入コースの平均) を スロー（1〜3コース）・ダッシュ（4〜6コース）別に平均し、今日の枠と同じ起こしの値と
+#   違う起こしの値（それぞれ全体の平均との差）に係数を掛けて exp する。§44 までの後に重ねる。両方30走以上の選手だけ。
+#   前半で決めて後半で確かめて合格（後半の3連単の対数損失 −0.0028 [−0.0037, −0.0019]。勝負の回収率は変わらない）。
+#   いまの値は全期間で決め直したもの（1着・2着・3着）
+SD_SAME = (0.802, 0.650, 0.650)
+SD_OTHER = (-0.255, -0.084, -0.143)
+SD_MEAN = {"スロー": (-0.0041, 0.0209), "ダッシュ": (0.0149, -0.0107)}   # 今日の起こし → (同じ起こし, 違う起こし) の平均
+SD_MIN = 30              # スロー・ダッシュそれぞれの走数がこれ以上の選手だけ
+SD_DAYS_MIN = 330        # 材料の日数（365日のうち）がこれより少なければ使わない
+SD_SHOW = 0.10           # 理由の行に出す、スローとダッシュの差（3着内率）
+SDREC = {}
 
 
 def fetch_form(path=FORM_FILE, today=None):
@@ -407,6 +420,50 @@ def fetch_form(path=FORM_FILE, today=None):
         return {}, None
     print("前節・今節の成績 {} {}人".format(d, len(j["racers"])))
     return j["racers"], d
+
+
+def fetch_sd(path=FORM_FILE):
+    """登録番号 -> [スローの走数, 合計, ダッシュの走数, 合計]（§48）。form が使えない・材料が足りない・古い形の form なら {}"""
+    if not FORM_DATE:
+        return {}
+    try:
+        j = json.load(open(path, encoding="utf-8"))
+    except Exception:
+        return {}
+    if (j.get("sd_days") or 0) < SD_DAYS_MIN or not j.get("sd"):
+        print("★スロー・ダッシュ別の成績が無い・足りない（{}日）ので使いません".format(j.get("sd_days")))
+        return {}
+    return j["sd"]
+
+
+def sd_values(x):
+    """選手の (今日と同じ起こしの成績, 違う起こしの成績)。走数が足りなければ None"""
+    v = SDREC.get(str(x.get("toban")))
+    if not v or v[0] < SD_MIN or v[2] < SD_MIN:
+        return None
+    slow, dash = v[1] / v[0], v[3] / v[2]
+    return (slow, dash) if int(x["lane"]) <= 3 else (dash, slow)
+
+
+def sd_logk(x):
+    """§48 の係数の対数（1着・2着・3着）。x["sd"] が無ければ None"""
+    if not x.get("sd"):
+        return None
+    ms, mo = SD_MEAN["スロー" if int(x["lane"]) <= 3 else "ダッシュ"]
+    a, b = x["sd"][0] - ms, x["sd"][1] - mo
+    return [SD_SAME[k] * a + SD_OTHER[k] * b for k in range(3)]
+
+
+def sd_reason(x):
+    """スローとダッシュの差がはっきりした選手の理由の1行。無ければ None"""
+    lk = sd_logk(x)
+    if lk is None or abs(x["sd"][0] - x["sd"][1]) < SD_SHOW:
+        return None
+    slow, dash = x["sd"] if int(x["lane"]) <= 3 else x["sd"][::-1]
+    up = sum(lk) > 0
+    return {"k": "スロー・ダッシュ別(過去1年)", "v": f"{'スロー' if slow > dash else 'ダッシュ'}が得意",
+            "note": f"3着内率のコース平均との差 スロー{slow*100:+.0f}・ダッシュ{dash*100:+.0f}ポイント・補正で{'上げた' if up else '下げた'}",
+            "d": 1 if up else -1}
 
 
 def _dord(d):
@@ -524,13 +581,15 @@ def parse_tenji(html):
 def adjust(combos, lanes, jcd=None):
     """cascade の [(組, 確率)] に補正を掛ける → (1着, 2着, 3着の確率, 組, 区分)。
     §40 今節F・今節ST、§42 中日の調子・初日の1号艇、§43 1着確率の当て直し・江戸川の1号艇・展示タイム（trank があれば）、
-    §44 前2節・今節の相手と枠を加味した成績（p2g・nowg があれば）"""
+    §44 前2節・今節の相手と枠を加味した成績（p2g・nowg があれば）、§48 スロー・ダッシュ別の得意（sd があれば）"""
     g = [None] * 6
     fm = [None] * 6
     sh = [False] * 6
     tr = [None] * 6
     p2g, nwg = [None] * 6, [None] * 6
+    slk = [None] * 6
     for x in lanes:
+        slk[int(x["lane"]) - 1] = sd_logk(x)        # スロー・ダッシュ別の得意（§48）
         p2g[int(x["lane"]) - 1] = x.get("p2g")      # 前2節（§44b。main で決める）
         nwg[int(x["lane"]) - 1] = x.get("nowg")     # 今節（§44c）
         g[int(x["lane"]) - 1] = adj_group(x)
@@ -568,8 +627,8 @@ def adjust(combos, lanes, jcd=None):
         out2.append((c, v * k))
     s = sum(v for _, v in out2)
     out = [(c, v / s) for c, v in out2]
-    # §44 前2節・今節（相手と枠を加味）。検証と同じく §43 までの後に掛ける
-    if any(z for z in p2g + nwg):
+    # §44 前2節・今節（相手と枠を加味）と §48 スロー・ダッシュ別。検証と同じく §43 までの後に掛ける
+    if any(z for z in p2g + nwg + slk):
         out3 = []
         for c, v in out:
             k = 1.0
@@ -579,6 +638,8 @@ def adjust(combos, lanes, jcd=None):
                     k *= P2K[p2g[b]][pos]
                 if nwg[b] in NOWK:
                     k *= NOWK[nwg[b]][pos]
+                if slk[b]:
+                    k *= math.exp(slk[b][pos])
             out3.append((c, v * k))
         s = sum(v for _, v in out3)
         out = [(c, v / s) for c, v in out3]
@@ -1012,9 +1073,10 @@ def main():
     sess.headers.update(UA)
     sess.mount("https://", requests.adapters.HTTPAdapter(
         pool_connections=8, pool_maxsize=8))
-    global MOTOR, MOTOR_DATE, RACERS, FORM_DATE
+    global MOTOR, MOTOR_DATE, RACERS, FORM_DATE, SDREC
     MOTOR, MOTOR_DATE = fetch_motor()
     RACERS, FORM_DATE = fetch_form()
+    SDREC = fetch_sd()
     keep_last_day(args, date)
     prev_doc = load_prev(args, date)
     rec = load_record(args)
@@ -1112,7 +1174,8 @@ def main():
                     x["tenji"], x["trank"] = tj.get(int(x["lane"])), rk.get(int(x["lane"]))
             for x in race["lanes"]:             # ★前2節・今節（相手と枠を加味、§44）
                 x["p2g"], x["p2r"], x["nowg"], x["nowr"] = form2_groups(x, jcd, date)
-            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"], jcd)   # ★補正（§40・§42・§43・§44）
+                x["sd"] = sd_values(x)          # ★スロー・ダッシュ別の得意（§48）
+            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"], jcd)   # ★補正（§40・§42・§43・§44・§48）
             keep = prev.get((jcd, race["rno"]))
             carry = None
             # 深夜など、コース別がまだ公開されていない時間に取った記録は
@@ -1155,10 +1218,11 @@ def main():
                               "m2": x.get("m_2ren"),
                               "why": merge_why(why[i], [adj_reason(x, grp[int(x["lane"]) - 1]),
                                                         form_reason(x), shonichi_reason(x),
-                                                        tenji_reason(x), *form2_reason(x)]),
+                                                        sd_reason(x), tenji_reason(x), *form2_reason(x)]),
                               "adj": grp[int(x["lane"]) - 1], "form": x.get("form"),
                               "tenji": x.get("tenji"), "trank": x.get("trank"),
-                              "p2g": x.get("p2g"), "nowg": x.get("nowg")})
+                              "p2g": x.get("p2g"), "nowg": x.get("nowg"),
+                              "sd": [round(v, 3) for v in x["sd"]] if x.get("sd") else None})
             top = int(np.argmax(p))
             races.append({
                 "rno": race["rno"], "name": race["name"],
