@@ -445,7 +445,7 @@ const topLane = r => r.top_lane ?? (r.boats?.length ? r.boats.reduce((a, b) => (
 const S = {
   tab: 'race', date: null, dateExplicit: false, H: null, days: {}, idx: {},
   layout: store.get('layout', 'venue'), filter: 'all', sort: 'time',
-  openV: new Set(), openR: new Set(), openInit: false, showDone: false,
+  openV: new Set(), openR: new Set(), showDone: false,
   period: store.get('period', 'all'), ledgerN: 30, focus: null, loadedAt: 0,
 };
 
@@ -589,8 +589,8 @@ function setTab(t) {
     b.setAttribute('aria-selected', String(b.dataset.tab === t)));
 }
 function go(hash) { if (location.hash !== hash) location.hash = hash; else route(); }
-/* 開いている場・レースを忘れる。次に描くとき、最初の1回だけ一番上の場を開く */
-function resetOpen() { S.openR.clear(); S.openV.clear(); S.openInit = false; }
+/* 開いている場・レースを忘れる（どの日も全部閉じた状態で始める） */
+function resetOpen() { S.openR.clear(); S.openV.clear(); }
 async function route() {
   const h = decodeURIComponent(location.hash.replace(/^#/, ''));
   const [tab, a, b] = h.split('/');
@@ -662,10 +662,6 @@ async function renderRace() {
   stamp(d.updated);
   S.idx = {};
   for (const v of d.venues) for (const r of v.races) S.idx[v.jcd + '-' + r.rno] = {v, r};
-  if (!S.openInit) {          // ★描くたびに開くと、全部とじても一番上の場だけ開いてしまう
-    S.openInit = true;
-    if (!S.openV.size && d.venues[0]) S.openV.add(d.venues[0].jcd);
-  }
 
   const sum = daySummary(d);
   const top = topSet(d);
