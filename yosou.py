@@ -403,6 +403,17 @@ SD_MIN = 30              # スロー・ダッシュそれぞれの走数がこ�
 SD_DAYS_MIN = 330        # 材料の日数（365日のうち）がこれより少なければ使わない
 SD_SHOW = 0.10           # 理由の行に出す、スローとダッシュの差（3着内率）
 SDREC = {}
+# ★選手自身の見込みのスタート（v24 の band_howto.md §51、2026-12-31）。
+#   コース別ST・今節の平均ST（走数が多いほど重く）・F持ち・今節F・枠 から今日のSTを見込み、枠の平均との差（0.01秒が1）に
+#   係数を掛けて exp する。§48 までの後に重ねる。コース別ST が無い艇はそのまま。
+#   前半で決めて後半で確かめて合格（後半の3連単の対数損失 −0.0003 [−0.0005, −0.0001]。効きは小さい。勝負の回収率は 83.1 → 82.5% でほぼ同じ）。
+#   隣の艇の見込みST（壁・へこみ）も試したが、後半で効かず入れていない。いまの値は全期間で決め直したもの
+ST_CST = 0.6578
+ST_NOW = ((1, 2, 0.1108), (3, 4, 0.2013), (5, 99, 0.2734))   # 今節の走数（から, まで）→ (今節ST − コース別ST) の重み
+ST_F, ST_FNOW = 0.0122, 0.0281                               # F持ち（F数1以上）・今節F
+ST_LANE = (0.0479, 0.0533, 0.0506, 0.0530, 0.0562, 0.0601)
+ST_MEAN = (0.1514, 0.1627, 0.1577, 0.1622, 0.1674, 0.1800)
+ST_K = (-0.0135, -0.0085, -0.0048)                           # 0.01秒遅いごとの、1着・2着・3着の係数の対数
 
 
 def fetch_form(path=FORM_FILE, today=None):
@@ -464,6 +475,30 @@ def sd_reason(x):
     return {"k": "スロー・ダッシュ別(過去1年)", "v": f"{'スロー' if slow > dash else 'ダッシュ'}が得意",
             "note": f"3着内率のコース平均との差 スロー{slow*100:+.0f}・ダッシュ{dash*100:+.0f}ポイント・補正で{'上げた' if up else '下げた'}",
             "d": 1 if up else -1}
+
+
+def st_gap(x):
+    """見込みのST − 枠の平均（0.01秒が1。正なら遅い）。コース別ST が無ければ None（§51）"""
+    c = x.get("c_st")
+    if c is None or c <= 0:
+        return None
+    b, c = int(x["lane"]) - 1, min(max(float(c), 0.05), 0.30)
+    e = ST_CST * c + ST_LANE[b]
+    s, n = x.get("st_setsu"), x.get("nruns") or 0
+    if s is not None:
+        d = min(max(float(s), 0.02), 0.35) - c
+        e += sum(w * d for lo, hi, w in ST_NOW if lo <= n <= hi)
+    if (x.get("f_count") or 0) >= 1:
+        e += ST_F
+    if x.get("f_now"):
+        e += ST_FNOW
+    return (e - ST_MEAN[b]) * 100
+
+
+def st_logk(x):
+    """§51 の係数の対数（1着・2着・3着）。見込めなければ None"""
+    z = st_gap(x)
+    return None if z is None else [k * z for k in ST_K]
 
 
 def _dord(d):
@@ -581,14 +616,17 @@ def parse_tenji(html):
 def adjust(combos, lanes, jcd=None):
     """cascade の [(組, 確率)] に補正を掛ける → (1着, 2着, 3着の確率, 組, 区分)。
     §40 今節F・今節ST、§42 中日の調子・初日の1号艇、§43 1着確率の当て直し・江戸川の1号艇・展示タイム（trank があれば）、
-    §44 前2節・今節の相手と枠を加味した成績（p2g・nowg があれば）、§48 スロー・ダッシュ別の得意（sd があれば）"""
+    §44 前2節・今節の相手と枠を加味した成績（p2g・nowg があれば）、§48 スロー・ダッシュ別の得意（sd があれば）、
+    §51 選手自身の見込みのスタート（コース別ST があれば）"""
     g = [None] * 6
     fm = [None] * 6
     sh = [False] * 6
     tr = [None] * 6
     p2g, nwg = [None] * 6, [None] * 6
     slk = [None] * 6
+    stk = [None] * 6
     for x in lanes:
+        stk[int(x["lane"]) - 1] = st_logk(x)        # 見込みのスタート（§51）
         slk[int(x["lane"]) - 1] = sd_logk(x)        # スロー・ダッシュ別の得意（§48）
         p2g[int(x["lane"]) - 1] = x.get("p2g")      # 前2節（§44b。main で決める）
         nwg[int(x["lane"]) - 1] = x.get("nowg")     # 今節（§44c）
@@ -627,8 +665,8 @@ def adjust(combos, lanes, jcd=None):
         out2.append((c, v * k))
     s = sum(v for _, v in out2)
     out = [(c, v / s) for c, v in out2]
-    # §44 前2節・今節（相手と枠を加味）と §48 スロー・ダッシュ別。検証と同じく §43 までの後に掛ける
-    if any(z for z in p2g + nwg + slk):
+    # §44 前2節・今節（相手と枠を加味）、§48 スロー・ダッシュ別、§51 見込みのスタート。検証と同じく §43 までの後に掛ける
+    if any(z for z in p2g + nwg + slk + stk):
         out3 = []
         for c, v in out:
             k = 1.0
@@ -640,6 +678,8 @@ def adjust(combos, lanes, jcd=None):
                     k *= NOWK[nwg[b]][pos]
                 if slk[b]:
                     k *= math.exp(slk[b][pos])
+                if stk[b]:
+                    k *= math.exp(stk[b][pos])
             out3.append((c, v * k))
         s = sum(v for _, v in out3)
         out = [(c, v / s) for c, v in out3]
@@ -1175,7 +1215,7 @@ def main():
             for x in race["lanes"]:             # ★前2節・今節（相手と枠を加味、§44）
                 x["p2g"], x["p2r"], x["nowg"], x["nowr"] = form2_groups(x, jcd, date)
                 x["sd"] = sd_values(x)          # ★スロー・ダッシュ別の得意（§48）
-            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"], jcd)   # ★補正（§40・§42・§43・§44・§48）
+            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"], jcd)   # ★補正（§40・§42・§43・§44・§48・§51）
             keep = prev.get((jcd, race["rno"]))
             carry = None
             # 深夜など、コース別がまだ公開されていない時間に取った記録は
