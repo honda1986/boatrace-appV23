@@ -340,6 +340,38 @@ class TestFNow(unittest.TestCase):
         self.assertFalse(x["f_now"])
 
 
+class TestSec51(unittest.TestCase):
+    """§51 選手自身の見込みのスタート"""
+
+    def test_gap(self):
+        x = {"lane": 2, "c_st": 0.18, "st_setsu": 0.12, "nruns": 3, "f_count": 1, "f_now": False}
+        want = (0.6578 * 0.18 + 0.0533 + 0.2013 * (0.12 - 0.18) + 0.0122 - 0.1627) * 100
+        self.assertAlmostEqual(Y.st_gap(x), want)
+        self.assertAlmostEqual(Y.st_gap(dict(x, f_now=True)), want + 2.81)
+        self.assertAlmostEqual(Y.st_gap(dict(x, nruns=0)), want + 0.2013 * 6)        # 今節まだ走っていない
+        self.assertAlmostEqual(Y.st_gap(dict(x, st_setsu=None)), want + 0.2013 * 6)
+        self.assertLess(Y.st_gap(dict(x, nruns=5)), Y.st_gap(dict(x, nruns=1)))      # 走数が多いほど今節を重く見る
+        self.assertAlmostEqual(Y.st_gap(dict(x, c_st=0.50, st_setsu=None)), Y.st_gap(dict(x, c_st=0.30, st_setsu=None)))
+        for c in (None, 0, 0.0):                                                     # コース別がまだ出ていない
+            self.assertIsNone(Y.st_gap(dict(x, c_st=c)))
+            self.assertIsNone(Y.st_logk(dict(x, c_st=c)))
+
+    def test_adjust(self):
+        combos = [("-".join(map(str, c)), 1 / 120) for c in itertools.permutations(range(1, 7), 3)]
+        lanes = [{"lane": i} for i in range(1, 7)]
+        base = Y.adjust(combos, lanes)
+        L = [dict(x, c_st={1: 0.12, 4: 0.22}.get(x["lane"])) for x in lanes]
+        got = Y.adjust(combos, L)
+        self.assertGreater(got[0][0], base[0][0])      # 速い1号艇は上がる
+        self.assertLess(got[0][3], base[0][3])         # 遅い4号艇は下がる
+        k = {"1": Y.st_logk(L[0]), "4": Y.st_logk(L[3])}
+        ref = {c: v * np.exp(sum(k.get(t, (0, 0, 0))[i] for i, t in enumerate(c.split("-")))) for c, v in base[3]}
+        s = sum(ref.values())
+        for c, v in got[3]:
+            self.assertAlmostEqual(v, ref[c] / s, places=9)
+        self.assertAlmostEqual(sum(v for _, v in got[3]), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
 
