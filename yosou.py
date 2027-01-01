@@ -142,6 +142,11 @@ NOTIFY_BEFORE = 5        # ネット締切の何分前に通知するか(ntfyの
 #   1回目(保険) … 見つけ次第すぐ予約。朝のオッズなので金額はあてにならない
 #   2回目(本命) … 締切30分前ごろのオッズで予約し直す。こちらを使う
 FINAL_LO, FINAL_HI = 22, 38   # 締切までこの分数のときが「本命」の予約どき
+# ★v23 の勝負レースは通知しない（ユーザーの希望、2027-01-01。通知は v24 の買い目だけにする）。
+#   送らないだけで、notified・notified_final の印は今までどおりの時刻に付ける。印は予想と買い目を
+#   そこで固定する働きもしていて（redo_for_motor・展示の取り直し・淡水）、付けないと勝負の記録が前とつながらない。
+#   通知を戻すときは True にする
+NOTIFY_SEND = False
 ODDS_MAX_AGE = 12        # オッズがこの分数より古ければ取り直す
 ODDS_HORIZON = 24 * 60   # 締切までこの分数以内のレースのオッズを取る
                          # 朝の時点で全候補を取り、通知を予約できるようにする
@@ -937,7 +942,10 @@ def explain(race, contrib, fi):
 def notify(topic, r, venue, app_url, at=None, final=False, rec=None):
     """at を渡すと ntfy の予約送信になる。朝のうちに全部登録できる。
     venue(場名) はレース側に持っていないので、呼び出し元から渡す。
-    rec はこれまでの勝負レースの実績(history.record)。"""
+    rec はこれまでの勝負レースの実績(history.record)。
+    NOTIFY_SEND が False なら送らずに True を返す（呼び出し元は印だけ付ける）"""
+    if not NOTIFY_SEND:
+        return True
     if not topic:
         return False
     buy = r.get("buy") or []
@@ -1479,6 +1487,7 @@ def main():
     nf = sum(1 for v in venues for r in v["races"] if r.get("notified_final"))
     print(f"\n勝負レース {ns}件 / 保険 {sent}件 / 本命 {final_sent}件"
           f" (本命は累計{nf}件)"
+          + ("" if NOTIFY_SEND else " ※通知は止めています（印だけ）")
           + (f" / 締切済み {skip}件" if skip else ""))
 
     venues.sort(key=lambda v: v["first"])
