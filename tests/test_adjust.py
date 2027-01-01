@@ -372,6 +372,28 @@ class TestSec51(unittest.TestCase):
         self.assertAlmostEqual(sum(v for _, v in got[3]), 1.0)
 
 
+class TestNotifyOff(unittest.TestCase):
+    """v23 の勝負は通知しない（2027-01-01）。送らずに True を返し、印は今までどおり付く"""
+    R = {"rno": 1, "close": "12:00", "net": "11:57", "X": 16000, "odds_at": "11:20",
+         "buy": [{"c": "1-2-3", "o": 8.0, "y": 10000}]}
+
+    def test_off(self):
+        self.assertFalse(Y.NOTIFY_SEND)
+        with mock.patch.object(Y.requests, "post") as post:
+            for topic in ("t", ""):
+                for final in (False, True):
+                    self.assertTrue(Y.notify(topic, self.R, "大村", "", at=1, final=final))
+            post.assert_not_called()
+
+    def test_on(self):
+        with mock.patch.object(Y, "NOTIFY_SEND", True), mock.patch.object(Y.requests, "post") as post:
+            post.return_value.status_code = 200
+            self.assertTrue(Y.notify("t", self.R, "大村", "", at=1, final=True))
+            self.assertEqual(post.call_count, 1)
+            self.assertFalse(Y.notify("", self.R, "大村", "", at=1, final=True))
+            self.assertEqual(post.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
