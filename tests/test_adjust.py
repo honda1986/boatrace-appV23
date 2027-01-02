@@ -372,6 +372,66 @@ class TestSec51(unittest.TestCase):
         self.assertAlmostEqual(sum(v for _, v in got[3]), 1.0)
 
 
+class TestSec54(NoCalib):
+    """§54: 風の補正"""
+    def html(self, name):
+        with open(os.path.join(HERE, "fixtures", name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_parse_wind(self):
+        self.assertEqual(Y.parse_wind(self.html("beforeinfo_20261110_22_12.html")), (5.0, 12))
+        self.assertEqual(Y.parse_wind(self.html("beforeinfo_20261110_4_1.html")), (3.0, 15))
+        self.assertIsNone(Y.parse_wind("<html></html>"))
+        self.assertIsNone(Y.parse_wind('<div class="weather1_body"></div>'))
+
+    def test_fetch(self):
+        h = self.html("beforeinfo_20261110_22_12.html")
+
+        class S:
+            def __init__(self, text):
+                self.text = text
+
+            def get(self, *a, **k):
+                if self.text is None:
+                    raise Y.requests.RequestException("x")
+                return self
+
+            def raise_for_status(self):
+                pass
+        tj, w = Y.fetch_tenji(S(h), 22, 12, "20261110")
+        self.assertEqual((len(tj), w), (6, (5.0, 12)))
+        self.assertEqual(Y.fetch_tenji(S("<html></html>"), 22, 12, "20261110"), (None, None))
+        self.assertEqual(Y.fetch_tenji(S(None), 22, 12, "20261110"), (None, None))
+
+    def test_along(self):
+        self.assertAlmostEqual(Y.wind_along((6.0, 5)), 6.0)       # 追い風
+        self.assertAlmostEqual(Y.wind_along((6.0, 13)), -6.0)     # 向かい風
+        self.assertAlmostEqual(Y.wind_along((6.0, 9)), 0.0)       # 横風
+        self.assertEqual(Y.wind_along((0.0, 17)), 0.0)
+        self.assertEqual(Y.wind_along((6.0, None)), 0.0)
+
+    def test_adjust(self):
+        cb = combos_from(P1)
+        base = Y.adjust(cb, lanes())[0]
+        np.testing.assert_allclose(Y.adjust(cb, lanes(), wind=None)[0], base)
+        tail, head, calm = (Y.adjust(cb, lanes(), wind=w) for w in ((8.0, 5), (8.0, 13), (0.0, 17)))
+        self.assertLess(tail[0][0], base[0])
+        self.assertLess(head[0][0], base[0])
+        self.assertGreater(calm[0][0], base[0])
+        self.assertGreater(tail[0][1], head[0][1])                # 2号艇は追い風のほうが上
+        for r in (tail, head, calm):
+            self.assertAlmostEqual(sum(v for _, v in r[3]), 1.0)
+        np.testing.assert_allclose(Y.adjust(cb, lanes(), wind=(10.0, None))[0], Y.adjust(cb, lanes(), wind=(15.0, None))[0])
+
+    def test_reason(self):
+        r = Y.wind_reason({"lane": 1}, (6.0, 13))
+        self.assertEqual((r["k"], r["v"], r["d"]), ("風", "向かい風6m", -1))
+        self.assertEqual(Y.wind_reason({"lane": 2}, (7.0, 5))["d"], 1)
+        self.assertEqual(Y.wind_reason({"lane": 1}, (0.0, 17))["v"], "無風")
+        self.assertIsNone(Y.wind_reason({"lane": 1}, (3.0, 9)))   # ほとんど動かない
+        self.assertIsNone(Y.wind_reason({"lane": 1}, None))
+
+
 class TestNotifyOff(unittest.TestCase):
     """v23 の勝負は通知しない（2027-01-01）。送らずに True を返し、印は今までどおり付く"""
     R = {"rno": 1, "close": "12:00", "net": "11:57", "X": 16000, "odds_at": "11:20",

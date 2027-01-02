@@ -506,6 +506,55 @@ def st_logk(x):
     return None if z is None else [k * z for k in ST_K]
 
 
+# ★風の補正（§54）。展示タイムと同じ直前情報のページの風速・風向で、着順 × 枠の係数を掛ける。
+#   風が強いほど1号艇の1着が減り、強い追い風では2号艇の差しが増える。モデルは風を見ていない（7m以上で1号艇を約7ポイント高く見ていた）。
+#   風速は WIND_CAP で頭打ちにして平均 WIND_MEAN を引く。追い風成分は 風速 × cos（追い風が正）。風が取れなければ掛けない
+WIND_CAP, WIND_MEAN = 10, 2.81
+WIND_V = ((-0.0488, -0.0099, 0.0104, 0.0229, -0.0011, 0.0265),       # 風速1mごとの係数の対数。1着（1〜6号艇）
+          (-0.0138, -0.0012, 0.0087, 0.0020, 0.0037, 0.0007),       # 2着
+          (-0.0059, 0.0035, -0.0051, -0.0050, 0.0069, 0.0056))       # 3着
+WIND_A = ((0.0031, 0.0404, -0.0042, -0.0047, -0.0145, -0.0200),       # 追い風成分1mごと。1着
+          (0.0110, 0.0298, 0.0059, -0.0017, -0.0206, -0.0244),
+          (0.0063, 0.0173, -0.0040, -0.0058, -0.0080, -0.0059))
+WIND_SHOW = 0.05         # 1着の係数がこれ以上動いた艇だけ、理由に風を出す
+
+
+def wind_along(wind):
+    """(風速, 矢印の番号) → 追い風成分（追い風が正、向かい風が負）。番号は 5 が追い風・13 が向かい風、17 は無風"""
+    v, w = wind
+    if w is None or not (1 <= int(w) <= 16):
+        return 0.0
+    return v * math.cos(math.radians((int(w) - 5) * 22.5))
+
+
+def wind_logk(wind):
+    """§54 の係数の対数 [着順][枠]。風が取れていなければ None"""
+    if not wind or wind[0] is None:
+        return None
+    s, a = min(max(float(wind[0]), 0.0), WIND_CAP) - WIND_MEAN, wind_along(wind)
+    return [[WIND_V[j][b] * s + WIND_A[j][b] * a for b in range(6)] for j in range(3)]
+
+
+def wind_label(wind):
+    """画面に出す風（例: 向かい風6m）"""
+    v, a = wind[0], wind_along(wind)
+    if v <= 0:
+        return "無風"
+    kind = "追い風" if a >= 0.7 * v else "向かい風" if a <= -0.7 * v else "横風" if wind[1] and 1 <= int(wind[1]) <= 16 else "風"
+    return f"{kind}{v:.0f}m"
+
+
+def wind_reason(x, wind):
+    """風の補正の理由の1行。ほとんど動かない艇と、風が取れていないときは None"""
+    k = wind_logk(wind)
+    if k is None:
+        return None
+    d = math.exp(k[0][int(x["lane"]) - 1]) - 1
+    if abs(d) < WIND_SHOW:
+        return None
+    return {"k": "風", "v": wind_label(wind), "note": f"補正で{'上げた' if d > 0 else '下げた'}", "d": 1 if d > 0 else -1}
+
+
 def _dord(d):
     d = int(d)
     return datetime(d // 10000, d // 100 % 100, d % 100).toordinal()
@@ -584,14 +633,32 @@ def tenji_rank(tj):
 
 
 def fetch_tenji(sess, jcd, rno, date):
-    """公式の直前情報から展示タイム {艇番: 秒}。6艇そろわなければ None"""
+    """公式の直前情報から (展示タイム {艇番: 秒}, 風 (風速, 矢印の番号))。展示が6艇そろわなければ (None, None)、風が読めなければ風は None"""
     try:
         r = sess.get(f"{BASE}/beforeinfo", params={"rno": rno, "jcd": f"{jcd:02d}", "hd": date}, timeout=25)
         r.raise_for_status()
         r.encoding = "utf-8"
     except requests.RequestException:
+        return None, None
+    tj = parse_tenji(r.text)
+    return tj, (parse_wind(r.text) if tj else None)
+
+
+def parse_wind(html):
+    """直前情報の (風速m, 水面の図の上での風の矢印の番号 1〜17)。風速が読めなければ None、向きだけ読めなければ番号は None"""
+    box = BeautifulSoup(html, "html.parser").find("div", class_="weather1_body")
+    if box is None:
         return None
-    return parse_tenji(r.text)
+    v = None
+    for u in box.find_all("div", class_="weather1_bodyUnitLabel"):
+        t, d = u.find(class_="weather1_bodyUnitLabelTitle"), u.find(class_="weather1_bodyUnitLabelData")
+        if t and d and "風速" in t.get_text():
+            m = re.search(r"\d+(?:\.\d+)?", TK.norm(d.get_text()))
+            v = float(m.group()) if m else None
+    if v is None:
+        return None
+    m = re.search(r"weather1_bodyUnitImage\s+is-wind(\d+)", str(box))
+    return v, (int(m.group(1)) if m else None)
 
 
 def parse_tenji(html):
@@ -618,11 +685,12 @@ def parse_tenji(html):
     return out if len(out) == 6 else None
 
 
-def adjust(combos, lanes, jcd=None):
+def adjust(combos, lanes, jcd=None, wind=None):
     """cascade の [(組, 確率)] に補正を掛ける → (1着, 2着, 3着の確率, 組, 区分)。
     §40 今節F・今節ST、§42 中日の調子・初日の1号艇、§43 1着確率の当て直し・江戸川の1号艇・展示タイム（trank があれば）、
     §44 前2節・今節の相手と枠を加味した成績（p2g・nowg があれば）、§48 スロー・ダッシュ別の得意（sd があれば）、
-    §51 選手自身の見込みのスタート（コース別ST があれば）"""
+    §51 選手自身の見込みのスタート（コース別ST があれば）、§54 風（wind = (風速, 矢印の番号) があれば）"""
+    wk = wind_logk(wind)
     g = [None] * 6
     fm = [None] * 6
     sh = [False] * 6
@@ -670,8 +738,8 @@ def adjust(combos, lanes, jcd=None):
         out2.append((c, v * k))
     s = sum(v for _, v in out2)
     out = [(c, v / s) for c, v in out2]
-    # §44 前2節・今節（相手と枠を加味）、§48 スロー・ダッシュ別、§51 見込みのスタート。検証と同じく §43 までの後に掛ける
-    if any(z for z in p2g + nwg + slk + stk):
+    # §44 前2節・今節（相手と枠を加味）、§48 スロー・ダッシュ別、§51 見込みのスタート、§54 風。検証と同じく §43 までの後に掛ける
+    if wk or any(z for z in p2g + nwg + slk + stk):
         out3 = []
         for c, v in out:
             k = 1.0
@@ -685,6 +753,8 @@ def adjust(combos, lanes, jcd=None):
                     k *= math.exp(slk[b][pos])
                 if stk[b]:
                     k *= math.exp(stk[b][pos])
+                if wk:
+                    k *= math.exp(wk[pos][b])
             out3.append((c, v * k))
         s = sum(v for _, v in out3)
         out = [(c, v / s) for c, v in out3]
@@ -1195,8 +1265,8 @@ def main():
     if want:
         with ThreadPoolExecutor(max_workers=args.workers) as ex:
             got = list(ex.map(lambda jr: fetch_tenji(sess, jr[0], jr[1], date), want))
-        tenji = {jr: tj for jr, tj in zip(want, got) if tj}
-        print(f"展示タイム {len(tenji)}/{len(want)}レース（締切{TENJI_WIN}分前から）")
+        tenji = {jr: z for jr, z in zip(want, got) if z[0]}
+        print(f"展示タイム {len(tenji)}/{len(want)}レース（締切{TENJI_WIN}分前から）・風 {sum(z[1] is not None for z in tenji.values())}レース")
 
     # 3) 予想
     venues = []
@@ -1215,7 +1285,7 @@ def main():
             why = explain(race, contrib, fi)
             base = {c: X[:, fi[c]] for c in feats}
             p2m, p3m, combos = cascade(base, p, m2, m3, n2, n3)
-            tj = tenji.get((jcd, race["rno"]))
+            tj, wind = tenji.get((jcd, race["rno"])) or (None, None)   # 展示タイムと風（§54）
             if tj:                              # ★展示タイム（§43a）
                 rk = tenji_rank(tj)
                 for x in race["lanes"]:
@@ -1223,7 +1293,7 @@ def main():
             for x in race["lanes"]:             # ★前2節・今節（相手と枠を加味、§44）
                 x["p2g"], x["p2r"], x["nowg"], x["nowr"] = form2_groups(x, jcd, date)
                 x["sd"] = sd_values(x)          # ★スロー・ダッシュ別の得意（§48）
-            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"], jcd)   # ★補正（§40・§42・§43・§44・§48・§51）
+            p, p2m, p3m, combos, grp = adjust(combos, race["lanes"], jcd, wind)   # ★補正（§40・§42・§43・§44・§48・§51・§54）
             keep = prev.get((jcd, race["rno"]))
             carry = None
             # 深夜など、コース別がまだ公開されていない時間に取った記録は
@@ -1266,7 +1336,7 @@ def main():
                               "m2": x.get("m_2ren"),
                               "why": merge_why(why[i], [adj_reason(x, grp[int(x["lane"]) - 1]),
                                                         form_reason(x), shonichi_reason(x),
-                                                        sd_reason(x), tenji_reason(x), *form2_reason(x)]),
+                                                        sd_reason(x), tenji_reason(x), wind_reason(x, wind), *form2_reason(x)]),
                               "adj": grp[int(x["lane"]) - 1], "form": x.get("form"),
                               "tenji": x.get("tenji"), "trank": x.get("trank"),
                               "p2g": x.get("p2g"), "nowg": x.get("nowg"),
@@ -1292,6 +1362,7 @@ def main():
             })
             if tj:
                 races[-1]["tenji"] = True     # 展示を入れた（次の回からはそのまま引き継ぐ）
+                races[-1]["wind"] = list(wind) if wind else None   # 使った風（風速, 矢印の番号）
             if carry:                         # 展示で作り直したレースは、通知の記録を引き継ぐ（勝負はオッズを取り直して決め直す）
                 for k in ("notified", "tansui"):
                     if k in carry:
@@ -1496,7 +1567,7 @@ def main():
             "shobu_th": SHOBU_TH, "buy_p": BUY_P,
             "pay_lo": PAY_LO, "pay_hi": PAY_HI,
             "venues": venues,
-            "note": "オッズ・展示タイム・進入コースは使っていません"}
+            "note": "展示タイムと風は締切前に取れたレースだけ使っています。オッズ・進入コースは使っていません"}
     save(args, data)
     n = sum(len(v["races"]) for v in venues)
     print(f"\n{args.out} と {day_path(args, date)} を更新 ({len(venues)}場 {n}レース)")
